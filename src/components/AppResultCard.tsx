@@ -13,7 +13,13 @@ import {
   Star,
   X,
 } from 'lucide-react';
-import type { AppMetadata, ArchType, DownloadJobEvent, PackageFormat } from '../../shared/types';
+import type {
+  AppMetadata,
+  AppSearchResultItem,
+  ArchType,
+  DownloadJobEvent,
+  PackageFormat,
+} from '../../shared/types';
 import { buildDownloadFilename } from '../../shared/filename';
 import { ANDROID_VERSIONS } from '../../shared/deviceProfiles';
 import type { Lang } from '../i18n/translations';
@@ -30,6 +36,11 @@ interface AppResultCardProps {
   app: AppMetadata | null;
   loading: boolean;
   error: string | null;
+  searchLoading?: boolean;
+  searchError?: string | null;
+  searchResults?: AppSearchResultItem[] | null;
+  searchQuery?: string;
+  onSelectSearchResult?: (item: AppSearchResultItem) => void;
   arch: ArchType;
   setArch: (arch: ArchType) => void;
   androidApi: number;
@@ -49,6 +60,11 @@ export function AppResultCard({
   app,
   loading,
   error,
+  searchLoading = false,
+  searchError = null,
+  searchResults = null,
+  searchQuery = '',
+  onSelectSearchResult,
   arch,
   setArch,
   androidApi,
@@ -138,6 +154,34 @@ export function AppResultCard({
     );
   }
 
+  if (searchLoading) {
+    return (
+      <div className="apk-surface-card rounded-3xl p-6 sm:p-7">
+        <div className="space-y-2 rounded-2xl border border-violet-400/15 bg-[#0e0a26]/70 p-4">
+          <div className="flex items-center gap-3 text-sm font-semibold text-blue-300">
+            <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-blue-400 border-t-transparent" />
+            <span>{t.nameSearchLoadingTitle}</span>
+          </div>
+          <p className="text-xs leading-relaxed text-slate-400">{t.nameSearchLoadingSubtitle}</p>
+        </div>
+        <div className="mt-4 space-y-2.5">
+          {[0, 1, 2, 3].map((idx) => (
+            <div
+              key={idx}
+              className="flex items-center gap-3 rounded-2xl border border-violet-400/10 bg-[#120d31]/60 p-3"
+            >
+              <div className="h-12 w-12 shrink-0 animate-pulse rounded-xl bg-violet-500/20" />
+              <div className="flex-1 space-y-2">
+                <div className="h-4 w-1/2 animate-pulse rounded bg-violet-400/20" />
+                <div className="h-3 w-1/3 animate-pulse rounded bg-indigo-400/15" />
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   if (error) {
     return (
       <div className="apk-surface-card rounded-3xl border-rose-500/35 p-6 sm:p-7">
@@ -152,6 +196,103 @@ export function AppResultCard({
             <p className="text-sm leading-relaxed text-slate-200">{error}</p>
           </div>
         </div>
+      </div>
+    );
+  }
+
+  if (!app && searchError) {
+    return (
+      <div className="apk-surface-card rounded-3xl border-rose-500/35 p-6 sm:p-7">
+        <div className="flex items-start gap-3">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-rose-500/15 text-rose-300">
+            <AlertTriangle className="h-5 w-5" />
+          </div>
+          <div className="space-y-1.5">
+            <h3 className="text-base font-bold text-rose-200">
+              {t.nameSearchFailed}
+            </h3>
+            <p className="text-xs leading-relaxed text-slate-300">{searchError}</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!app && searchResults !== null) {
+    return (
+      <div className="apk-surface-card rounded-3xl p-6 sm:p-7">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-violet-400/15 pb-3">
+          <h2 className="text-base font-extrabold text-white">
+            {t.nameSearchResultsTitle}:{' '}
+            <span className="text-violet-300">"{searchQuery}"</span>
+          </h2>
+          <span className="font-mono text-xs text-slate-400 tabular-nums">
+            {searchResults.length}
+          </span>
+        </div>
+
+        {searchResults.length === 0 ? (
+          <p className="py-6 text-center text-sm text-slate-300">{t.nameSearchNoResults}</p>
+        ) : (
+          <div className="max-h-[460px] space-y-2.5 overflow-y-auto pe-1">
+            {searchResults.map((item) => (
+              <button
+                key={item.packageId}
+                type="button"
+                disabled={!item.isFree}
+                onClick={() => {
+                  if (item.isFree && onSelectSearchResult) {
+                    onSelectSearchResult(item);
+                  }
+                }}
+                className={`flex w-full items-center gap-3.5 rounded-2xl border p-3 text-start transition-colors ${
+                  item.isFree
+                    ? 'border-violet-400/20 bg-[#120d31]/80 hover:border-blue-400/60 hover:bg-[#17113d]'
+                    : 'cursor-not-allowed border-slate-700/50 bg-[#0d0a24]/60 opacity-65'
+                }`}
+              >
+                <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-violet-400/20 bg-[#0d0923]">
+                  {item.icon ? (
+                    <img
+                      src={item.icon}
+                      alt={item.title}
+                      className="h-full w-full object-cover"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <Package className="h-6 w-6 text-violet-300" />
+                  )}
+                </div>
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="truncate text-sm font-bold text-white" title={item.title}>
+                      {item.title}
+                    </div>
+                    <span
+                      className={`shrink-0 text-[11px] font-bold ${
+                        item.isFree ? 'text-emerald-400' : 'text-rose-300'
+                      }`}
+                    >
+                      {item.isFree ? t.freeBadge : t.paidUnavailableBadge}
+                    </span>
+                  </div>
+
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-slate-300">
+                    <span className="truncate text-violet-200/90">{item.developer}</span>
+                    <span aria-hidden="true" className="text-slate-500">
+                      ·
+                    </span>
+                    <span className="inline-flex items-center gap-1 tabular-nums">
+                      <Star className="h-3 w-3 text-amber-400" />
+                      {item.rating}
+                    </span>
+                  </div>
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     );
   }

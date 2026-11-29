@@ -1,6 +1,16 @@
 export type ArchType = 'arm64-v8a' | 'armeabi-v7a';
 export type PackageFormat = 'apk' | 'xapk';
 
+export interface AppSearchResultItem {
+  packageId: string;
+  title: string;
+  developer: string;
+  icon: string;
+  rating: string;
+  isFree: boolean;
+  priceText: string;
+}
+
 export interface AppMetadata {
   packageId: string;
   title: string;

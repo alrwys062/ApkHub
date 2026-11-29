@@ -19,6 +19,7 @@ import { cleanupExpiredCache, getCacheEntryByKey, listCacheEntries } from '../ut
 import { buildContentDisposition } from '../utils/bundler.ts';
 import { getProvidersAvailability } from '../providers/registry.ts';
 import { AppNotFoundError, lookupAppMetadata, PaidAppError } from '../services/playMetadata.ts';
+import { searchPlayApps } from '../services/playSearch.ts';
 import { getJobRecord, startDownloadJob } from '../services/downloadManager.ts';
 import {
   createRateLimiter,
@@ -98,6 +99,52 @@ export function createApiRouter(): express.Router {
       androidVersions: ANDROID_VERSIONS,
       alternativeSources: ALTERNATIVE_SOURCES,
     });
+  });
+
+  router.get('/search', lookupLimiter, async (req, res) => {
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const safeLang = req.query.lang === 'en' ? 'en' : 'ar';
+    const safeCountry = sanitizeCountry(req.query.country);
+
+    if (!rawQuery || rawQuery.length > 120) {
+      res.status(400).json({
+        error:
+          safeLang === 'ar'
+            ? 'أدخل اسم التطبيق للبحث (بحد أقصى 120 حرفاً).'
+            : 'Please provide a valid search query (max 120 characters).',
+        code: 'INVALID_SEARCH_QUERY',
+      });
+      return;
+    }
+
+    try {
+      const { results, fromCache } = await searchPlayApps({
+        query: rawQuery,
+        lang: safeLang,
+        country: safeCountry,
+      });
+      res.json({
+        results,
+        fromCache,
+        query: rawQuery,
+        lang: safeLang,
+        country: safeCountry,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendLog({
+        level: 'error',
+        source: 'search',
+        message: `Name search failed for "${rawQuery}" (${safeLang}/${safeCountry}): ${msg}`,
+      });
+      res.status(502).json({
+        error:
+          safeLang === 'ar'
+            ? 'تعذّر البحث الآن، الصق الرابط مباشرة'
+            : 'Search is currently unavailable. Please paste the Google Play link directly.',
+        code: 'SEARCH_FAILED',
+      });
+    }
   });
 
   router.post('/lookup', lookupLimiter, async (req, res) => {

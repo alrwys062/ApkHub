@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type {
   AppMetadata,
+  AppSearchResultItem,
   ArchType,
   DownloadJobEvent,
   PackageFormat,
@@ -19,7 +20,7 @@ import type {
 import { DEVICE_PROFILES, SUPPORTED_COUNTRIES } from '../shared/deviceProfiles';
 import type { Lang } from './i18n/translations';
 import { TRANSLATIONS } from './i18n/translations';
-import { extractPackageIdClient } from './utils/packageParser';
+import { classifySearchInput } from './utils/packageParser';
 import { AppResultCard } from './components/AppResultCard';
 import { AlternativeSourcesGrid } from './components/AlternativeSourcesGrid';
 import { HelpAndAuroraView } from './components/HelpAndAuroraView';
@@ -61,6 +62,12 @@ export default function App() {
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [appMeta, setAppMeta] = useState<AppMetadata | null>(null);
+
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchResults, setSearchResults] = useState<AppSearchResultItem[] | null>(null);
+  const [activeSearchQuery, setActiveSearchQuery] = useState('');
+  const searchAbortRef = useRef<AbortController | null>(null);
 
   const [downloadJob, setDownloadJob] = useState<DownloadJobEvent | null>(null);
   const [isDownloading, setIsDownloading] = useState(false);
@@ -104,23 +111,106 @@ export default function App() {
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
       }
+      if (searchAbortRef.current) {
+        searchAbortRef.current.abort();
+      }
     };
   }, []);
 
-  const extracted = useMemo(() => extractPackageIdClient(rawInput), [rawInput]);
+  const inputClass = useMemo(() => classifySearchInput(rawInput), [rawInput]);
 
-  const performLookup = async (targetInput: string) => {
-    const check = extractPackageIdClient(targetInput);
-    if (!check.valid) {
-      setLookupError(t.invalidPackage);
-      setAppMeta(null);
-      return;
+  const performNameSearch = async (query: string, targetCountry: string, targetLang: Lang) => {
+    const trimmed = query.trim();
+    if (!trimmed) return;
+
+    if (searchAbortRef.current) {
+      searchAbortRef.current.abort();
     }
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
 
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
       eventSourceRef.current = null;
     }
+
+    setAppMeta(null);
+    setLookupError(null);
+    setDownloadJob(null);
+    setIsDownloading(false);
+    setSearchLoading(true);
+    setSearchError(null);
+    setActiveSearchQuery(trimmed);
+
+    try {
+      const qs = new URLSearchParams({
+        q: trimmed,
+        lang: targetLang,
+        country: targetCountry,
+      });
+      const res = await fetch(`/api/search?${qs.toString()}`, {
+        signal: controller.signal,
+      });
+      const data = (await res.json()) as { results?: AppSearchResultItem[]; error?: string };
+      if (!res.ok || !Array.isArray(data.results)) {
+        setSearchResults(null);
+        setSearchError(data.error || t.nameSearchFailed);
+      } else {
+        setSearchResults(data.results);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      setSearchResults(null);
+      setSearchError(t.nameSearchFailed);
+    } finally {
+      if (searchAbortRef.current === controller) {
+        setSearchLoading(false);
+      }
+    }
+  };
+
+  // Debounce 500ms when typing an app name (also updates cleanly on country/lang change)
+  useEffect(() => {
+    if (inputClass.kind === 'empty') {
+      setSearchResults(null);
+      setSearchError(null);
+      setActiveSearchQuery('');
+      return;
+    }
+    if (inputClass.kind !== 'name' || inputClass.query.length < 2) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      void performNameSearch(inputClass.query, country, lang);
+    }, 500);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inputClass, country, lang]);
+
+  const performLookup = async (targetInput: string) => {
+    const classified = classifySearchInput(targetInput);
+    if (classified.kind !== 'package') {
+      setLookupError(t.invalidPackage);
+      setAppMeta(null);
+      return;
+    }
+
+    if (searchAbortRef.current) {
+      searchAbortRef.current.abort();
+    }
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+      eventSourceRef.current = null;
+    }
+    setSearchLoading(false);
+    setSearchError(null);
+    setSearchResults(null);
     setDownloadJob(null);
     setIsDownloading(false);
     setLookupLoading(true);
@@ -131,7 +221,7 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          input: check.packageId,
+          input: classified.packageId,
           country,
           lang,
         }),
@@ -159,13 +249,29 @@ export default function App() {
   const handleSearchSubmit = (e: FormEvent) => {
     e.preventDefault();
     setView('home');
-    void performLookup(rawInput);
+    if (inputClass.kind === 'package') {
+      void performLookup(inputClass.packageId);
+    } else if (inputClass.kind === 'name') {
+      void performNameSearch(inputClass.query, country, lang);
+    } else {
+      setLookupError(t.invalidPackage);
+      setAppMeta(null);
+      setSearchResults(null);
+      setSearchError(null);
+    }
   };
 
   const handleQuickExample = (pkg: string) => {
     setRawInput(pkg);
     setView('home');
     void performLookup(pkg);
+  };
+
+  const handleSelectSearchResult = (item: AppSearchResultItem) => {
+    if (!item.isFree) return;
+    setRawInput(item.packageId);
+    setView('home');
+    void performLookup(item.packageId);
   };
 
   const handleStartDownload = async () => {
@@ -384,14 +490,21 @@ export default function App() {
                     </button>
                   </div>
 
-                  {/* Live Package ID Extraction Feedback */}
+                  {/* Live Input Classification Feedback */}
                   {rawInput.trim() && (
                     <div className="flex flex-wrap items-center gap-2 px-1 text-xs">
-                      {extracted.valid ? (
+                      {inputClass.kind === 'package' ? (
                         <>
                           <span className="text-slate-400">{t.extractedLabel}</span>
                           <span className="font-mono font-bold text-emerald-300" dir="ltr">
-                            {extracted.packageId}
+                            {inputClass.packageId}
+                          </span>
+                        </>
+                      ) : inputClass.kind === 'name' ? (
+                        <>
+                          <span className="text-slate-400">{t.nameSearchHintLabel}</span>
+                          <span className="font-semibold text-blue-300">
+                            {inputClass.query}
                           </span>
                         </>
                       ) : (
@@ -492,10 +605,16 @@ export default function App() {
               {/* Result / App Inspector Column */}
               <div className="lg:col-span-6">
                 <AppResultCard
+                  key={appMeta?.packageId || 'inspector'}
                   lang={lang}
                   app={appMeta}
                   loading={lookupLoading}
                   error={lookupError}
+                  searchLoading={searchLoading}
+                  searchError={searchError}
+                  searchResults={searchResults}
+                  searchQuery={activeSearchQuery}
+                  onSelectSearchResult={handleSelectSearchResult}
                   arch={arch}
                   setArch={setArch}
                   androidApi={androidApi}
@@ -515,7 +634,10 @@ export default function App() {
             {/* 4-Column Desktop Alternative Sources Section */}
             <AlternativeSourcesGrid
               lang={lang}
-              packageId={appMeta?.packageId || (extracted.valid ? extracted.packageId : '')}
+              packageId={
+                appMeta?.packageId ||
+                (inputClass.kind === 'package' ? inputClass.packageId : '')
+              }
             />
           </>
         )}

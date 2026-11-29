@@ -1,5 +1,11 @@
 const PACKAGE_REGEX = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$/;
 
+export type SearchInputClassification =
+  | { kind: 'empty' }
+  | { kind: 'package'; packageId: string }
+  | { kind: 'invalid-url' }
+  | { kind: 'name'; query: string };
+
 export function extractPackageIdClient(raw: string): {
   valid: boolean;
   packageId: string;
@@ -24,6 +30,28 @@ export function extractPackageIdClient(raw: string): {
     valid: candidate.length <= 150 && PACKAGE_REGEX.test(candidate),
     packageId: candidate,
   };
+}
+
+export function classifySearchInput(raw: string): SearchInputClassification {
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: 'empty' };
+
+  const looksLikeUrl =
+    trimmed.includes('://') ||
+    trimmed.toLowerCase().includes('play.google.com') ||
+    /[?&]id=/.test(trimmed) ||
+    trimmed.startsWith('market://');
+
+  const pkgCheck = extractPackageIdClient(trimmed);
+  if (pkgCheck.valid) {
+    return { kind: 'package', packageId: pkgCheck.packageId };
+  }
+
+  if (looksLikeUrl) {
+    return { kind: 'invalid-url' };
+  }
+
+  return { kind: 'name', query: trimmed };
 }
 
 export function buildAuroraMarketUrl(packageId: string): string {
