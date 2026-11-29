@@ -36,11 +36,10 @@ RUN ARCH="$(uname -m)" && \
 
 # Install Node dependencies and build Vite frontend
 COPY package*.json ./
-RUN npm ci || npm install
+RUN npm install --legacy-peer-deps
 
 COPY . .
-RUN npm run build
-
+RUN --legacy-peer-deps
 # Ensure runtime cache and data directories exist
 RUN mkdir -p /app/server/cache /app/server/data /app/server/tmp
 
