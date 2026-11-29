@@ -20,13 +20,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install gplaycli via pip (optional fallback provider)
 RUN pip3 install --no-cache-dir --break-system-packages gplaycli || true
 
-# Install apkeep prebuilt binary (direct download, no GitHub API)
+# Install apkeep (static musl build, works on any glibc version)
 RUN ARCH="$(uname -m)" && \
-    if [ "$ARCH" = "aarch64" ]; then TARGET="aarch64-unknown-linux-gnu"; \
-    else TARGET="x86_64-unknown-linux-gnu"; fi && \
+    if [ "$ARCH" = "aarch64" ]; then T="aarch64-unknown-linux"; \
+    else T="x86_64-unknown-linux"; fi && \
     BASE="https://github.com/EFForg/apkeep/releases/latest/download" && \
-    ( curl -fsSL "$BASE/apkeep-${TARGET}" -o /usr/local/bin/apkeep \
-      || curl -fsSL "$BASE/apkeep-$(echo "$TARGET" | sed 's/gnu/musl/')" -o /usr/local/bin/apkeep \
+    ( curl -fsSL "$BASE/apkeep-${T}-musl" -o /usr/local/bin/apkeep \
+      || curl -fsSL "$BASE/apkeep-${T}-gnu" -o /usr/local/bin/apkeep \
       || { echo "ERROR: could not download apkeep"; exit 1; } ) && \
     chmod +x /usr/local/bin/apkeep && \
     apkeep --version
