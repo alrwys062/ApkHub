@@ -30,7 +30,7 @@ export interface ProviderDownloadResult {
 }
 
 export interface ApkProvider {
-  id: 'apkeep' | 'gplayapi' | 'gplaycli' | 'aurora-dispenser';
+  id: 'apkeep' | 'gplayapi' | 'google-play' | 'gplaycli' | 'aurora-dispenser';
   name: string;
   checkAvailable(): Promise<boolean>;
   download(ctx: ProviderDownloadContext): Promise<ProviderDownloadResult>;

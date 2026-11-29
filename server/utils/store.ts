@@ -44,15 +44,19 @@ export interface StoreSchema {
 const DATA_DIR = path.resolve(process.cwd(), 'server', 'data');
 const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
 
+function hasGooglePlayEnv(): boolean {
+  return Boolean(process.env.GOOGLE_EMAIL?.trim() && process.env.GOOGLE_AAS_TOKEN?.trim());
+}
+
 const DEFAULT_PROVIDERS: ProviderConfig[] = [
   {
     id: 'apkeep',
     name: 'apkeep',
-    descriptionAr: 'أداة Rust عالية السرعة (المصدر الافتراضي APKPure ثم F-Droid كخيار أخير)',
-    descriptionEn: 'Fast Rust downloader (APKPure default, then F-Droid as last fallback)',
+    descriptionAr: 'أداة Rust عالية السرعة (APKPure بمهلة نشاط 60ث / حد أقصى 8د، ثم F-Droid بعد التحقق)',
+    descriptionEn: 'Fast Rust downloader (APKPure with 60s stall / 8m max timeout, then F-Droid via HEAD check)',
     enabled: true,
     priority: 1,
-    sourcesLabel: 'APKPure (Default) · F-Droid (Last)',
+    sourcesLabel: 'APKPure (Default) · F-Droid (Verified)',
   },
   {
     id: 'gplayapi',
@@ -64,22 +68,32 @@ const DEFAULT_PROVIDERS: ProviderConfig[] = [
     sourcesLabel: 'Google Play Finsky (Anonymous)',
   },
   {
-    id: 'gplaycli',
-    name: 'gplaycli',
-    descriptionAr: 'عميل Python احتياطي (خيار أخير) لتحميل حزم Google Play عبر سطر الأوامر',
-    descriptionEn: 'Python CLI fallback provider (last resort) for Google Play package retrieval',
-    enabled: true,
+    id: 'google-play',
+    name: 'google-play',
+    descriptionAr: 'تحميل مباشر عبر apkeep -d google-play (يعمل فقط عند ضبط GOOGLE_EMAIL و GOOGLE_AAS_TOKEN)',
+    descriptionEn: 'Direct Google Play via apkeep (active only when GOOGLE_EMAIL & GOOGLE_AAS_TOKEN exist)',
+    enabled: hasGooglePlayEnv(),
     priority: 3,
-    sourcesLabel: 'Google Play CLI (Last Option)',
+    sourcesLabel: 'Google Play (Credentials Env)',
   },
   {
     id: 'aurora-dispenser',
     name: 'Aurora Dispenser & Public Repo',
-    descriptionAr: 'خيار أخير: جلسة Aurora مجهولة + التحقق من مستودع F-Droid الرسمي',
-    descriptionEn: 'Last option: Aurora Store anonymous token dispenser & direct F-Droid verified repo',
+    descriptionAr: 'خيار أخير (مهلة 10 ثوانٍ): جلسة Aurora مجهولة + مستودع F-Droid الرسمي',
+    descriptionEn: 'Last fallback (10s timeout): Aurora anonymous dispenser & verified F-Droid repo',
     enabled: true,
     priority: 4,
     sourcesLabel: 'Aurora Dispenser · F-Droid (Last Option)',
+  },
+  {
+    id: 'gplaycli',
+    name: 'gplaycli',
+    descriptionAr: 'معطّل نهائياً بسبب خطأ TypeError ثابت',
+    descriptionEn: 'Permanently disabled due to fixed upstream TypeError',
+    enabled: false,
+    hidden: true,
+    priority: 99,
+    sourcesLabel: 'Disabled Permanently',
   },
 ];
 
@@ -89,7 +103,10 @@ function createDefaultStore(): StoreSchema {
     adminPasswordHash: null,
     jwtSigningSecret: crypto.randomBytes(32).toString('hex'),
     adminSessions: [],
-    providers: DEFAULT_PROVIDERS.map((p) => ({ ...p })),
+    providers: DEFAULT_PROVIDERS.map((p) => ({
+      ...p,
+      enabled: p.id === 'google-play' ? hasGooglePlayEnv() : p.enabled,
+    })),
     blockedPackages: [],
     stats: {
       totalLookups: 0,
@@ -130,6 +147,8 @@ function loadStoreFromDisk(): StoreSchema {
       ? parsed.adminSessions.filter((s) => s && typeof s.jti === 'string' && typeof s.exp === 'number' && s.exp > now)
       : [];
 
+    const googlePlayConfigured = hasGooglePlayEnv();
+
     const loaded: StoreSchema = {
       adminPasswordHash: parsed.adminPasswordHash ?? null,
       jwtSigningSecret:
@@ -141,6 +160,23 @@ function loadStoreFromDisk(): StoreSchema {
         Array.isArray(parsed.providers) && parsed.providers.length > 0
           ? DEFAULT_PROVIDERS.map((def) => {
               const saved = parsed.providers?.find((p) => p.id === def.id);
+              if (def.id === 'gplaycli') {
+                return { ...def, enabled: false, hidden: true, priority: 99 };
+              }
+              if (def.id === 'google-play') {
+                return {
+                  ...def,
+                  enabled: googlePlayConfigured ? (saved ? saved.enabled : true) : false,
+                  priority: saved ? saved.priority : def.priority,
+                };
+              }
+              if (def.id === 'aurora-dispenser') {
+                return {
+                  ...def,
+                  enabled: saved ? saved.enabled : def.enabled,
+                  priority: saved && saved.priority >= 4 ? saved.priority : 4,
+                };
+              }
               return saved
                 ? { ...def, enabled: saved.enabled, priority: saved.priority }
                 : { ...def };

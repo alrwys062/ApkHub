@@ -177,8 +177,8 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
   };
 
   const toggleProvider = async (id: string, enabled: boolean) => {
-    if (!token) return;
-    await fetch(`/api/admin/providers/${encodeURIComponent(id)}`, {
+    if (!token || id === 'gplaycli') return;
+    const res = await fetch(`/api/admin/providers/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -186,6 +186,10 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
       },
       body: JSON.stringify({ enabled: !enabled }),
     });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      if (err.error) setFeedbackMsg(err.error);
+    }
     void fetchDashboard();
   };
 
@@ -492,44 +496,72 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
       {/* Tab Content */}
       {dashboard && activeTab === 'providers' && (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          {dashboard.providers.map((p) => (
-            <div key={p.id} className="apk-surface-card flex flex-col justify-between rounded-2xl p-5">
-              <div>
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    <span className="font-mono text-xs font-bold text-violet-300">#{p.priority}</span>
-                    <h3 className="text-base font-bold text-white">{p.name}</h3>
+          {dashboard.providers.map((p) => {
+            const isPermanentDisabled = p.id === 'gplaycli';
+            return (
+              <div key={p.id} className="apk-surface-card flex flex-col justify-between rounded-2xl p-5">
+                <div>
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <span className="font-mono text-xs font-bold text-violet-300">#{p.priority}</span>
+                      <h3 translate="no" className="notranslate text-base font-bold text-white">
+                        {p.name}
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isPermanentDisabled}
+                      onClick={() => void toggleProvider(p.id, p.enabled)}
+                      className={`rounded-xl px-3 py-1.5 text-xs font-bold transition-colors ${
+                        isPermanentDisabled
+                          ? 'cursor-not-allowed border border-slate-700 bg-slate-800/70 text-slate-400 opacity-75'
+                          : p.enabled
+                            ? 'border border-emerald-500/35 bg-emerald-500/20 text-emerald-300'
+                            : 'border border-slate-600 bg-slate-700/40 text-slate-300'
+                      }`}
+                    >
+                      {isPermanentDisabled
+                        ? isAr
+                          ? 'disabled (نهائياً)'
+                          : 'disabled'
+                        : p.enabled
+                          ? isAr
+                            ? 'مفعّل'
+                            : 'Enabled'
+                          : isAr
+                            ? 'معطّل'
+                            : 'Disabled'}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void toggleProvider(p.id, p.enabled)}
-                    className={`rounded-xl px-3 py-1.5 text-xs font-bold transition-colors ${
-                      p.enabled
-                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
-                        : 'bg-slate-700/40 text-slate-300 border border-slate-600'
-                    }`}
-                  >
-                    {p.enabled ? (isAr ? 'مفعّل' : 'Enabled') : isAr ? 'معطّل' : 'Disabled'}
-                  </button>
+                  <p className="mt-2 text-xs leading-relaxed text-slate-300">
+                    {isAr ? p.descriptionAr : p.descriptionEn}
+                  </p>
                 </div>
-                <p className="mt-2 text-xs leading-relaxed text-slate-300">
-                  {isAr ? p.descriptionAr : p.descriptionEn}
-                </p>
+                <div className="mt-4 flex items-center justify-between border-t border-violet-400/15 pt-3 text-[11px]">
+                  <span translate="no" className="notranslate text-slate-400">
+                    {p.sourcesLabel}
+                  </span>
+                  <span className={p.binaryAvailable ? 'text-emerald-300' : 'text-amber-300'}>
+                    {p.id === 'gplaycli'
+                      ? isAr
+                        ? 'معطّل'
+                        : 'Disabled'
+                      : p.id === 'google-play' && !p.binaryAvailable
+                        ? isAr
+                          ? 'بانتظار GOOGLE_EMAIL / AAS_TOKEN'
+                          : 'Needs GOOGLE_EMAIL & AAS_TOKEN'
+                        : p.binaryAvailable
+                          ? isAr
+                            ? 'جاهز في الخادم'
+                            : 'Available in Runtime'
+                          : isAr
+                            ? 'متاح داخل Docker'
+                            : 'Available in Docker'}
+                  </span>
+                </div>
               </div>
-              <div className="mt-4 flex items-center justify-between border-t border-violet-400/15 pt-3 text-[11px]">
-                <span className="text-slate-400">{p.sourcesLabel}</span>
-                <span className={p.binaryAvailable ? 'text-emerald-300' : 'text-amber-300'}>
-                  {p.binaryAvailable
-                    ? isAr
-                      ? 'جاهز في الخادم'
-                      : 'Available in Runtime'
-                    : isAr
-                      ? 'متاح داخل Docker'
-                      : 'Available in Docker'}
-                </span>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -728,22 +760,27 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
                   style={{ userSelect: 'text' }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-mono font-bold text-emerald-300" dir="ltr">
+                    <span translate="no" className="notranslate font-mono font-bold text-emerald-300" dir="ltr">
                       {dl.filename}
                     </span>
                     <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                      {dl.format} · {formatBytes(dl.sizeBytes)} · {new Date(dl.timestamp).toLocaleString()}
+                      <span translate="no" className="notranslate">
+                        {dl.format}
+                      </span>{' '}
+                      · {formatBytes(dl.sizeBytes)} · {new Date(dl.timestamp).toLocaleString()}
                     </span>
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-300">
-                    <span>{dl.appTitle}</span>
-                    <span className="font-mono text-slate-400" dir="ltr">
+                    <span translate="no" className="notranslate">
+                      {dl.appTitle}
+                    </span>
+                    <span translate="no" className="notranslate font-mono text-slate-400" dir="ltr">
                       ({dl.packageId})
                     </span>
-                    <span className="font-mono text-blue-300" dir="ltr">
+                    <span translate="no" className="notranslate font-mono text-blue-300" dir="ltr">
                       arch: {dl.requestedArch} → {dl.actualArch}
                     </span>
-                    <span className="font-mono text-violet-300" dir="ltr">
+                    <span translate="no" className="notranslate font-mono text-violet-300" dir="ltr">
                       source: {dl.sourceUsed} {dl.fromCache ? '(cache)' : ''}
                     </span>
                   </div>
@@ -820,7 +857,11 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
                   style={{ userSelect: 'text' }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-400">
-                    <span className="select-text" style={{ userSelect: 'text' }}>
+                    <span
+                      translate="no"
+                      className="notranslate select-text"
+                      style={{ userSelect: 'text' }}
+                    >
                       [{log.level.toUpperCase()}] {log.source} {log.packageId ? `· ${log.packageId}` : ''}
                     </span>
                     <div className="flex items-center gap-2">
@@ -849,7 +890,11 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
                       </button>
                     </div>
                   </div>
-                  <p className="mt-1.5 text-slate-200 select-text" style={{ userSelect: 'text' }}>
+                  <p
+                    translate="no"
+                    className="notranslate mt-1.5 text-slate-200 select-text"
+                    style={{ userSelect: 'text' }}
+                  >
                     {log.message}
                   </p>
                 </div>

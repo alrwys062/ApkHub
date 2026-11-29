@@ -9,18 +9,16 @@ import {
   summarizeSingleLineError,
   verifyArchiveArchitecture,
 } from '../utils/bundler.ts';
+import {
+  APKEEP_MAX_DURATION_MS,
+  APKEEP_STALL_TIMEOUT_MS,
+  hasApkeepBinary,
+  runCommandWithActivityTimeout,
+} from '../utils/apkeepRunner.ts';
+import { checkFdroidPackageExists } from '../utils/fdroid.ts';
+import { createProxyDispatcher } from '../utils/validation.ts';
 
 const execFileAsync = promisify(execFile);
-const SOURCE_TIMEOUT_MS = 30_000;
-
-async function hasBinary(name: string): Promise<boolean> {
-  try {
-    await execFileAsync('which', [name], { timeout: 3000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function extractVersionFromApkeepOutput(stdout: string, outDir: string, packageId: string): string | null {
   try {
@@ -55,7 +53,7 @@ export async function listApkeepVersions(
   arch?: ArchType,
   proxyUrl?: string,
 ): Promise<{ ok: boolean; versions: string[]; error?: string }> {
-  const installed = await hasBinary('apkeep');
+  const installed = await hasApkeepBinary();
   if (!installed) {
     return { ok: false, versions: [], error: 'apkeep binary is not installed.' };
   }
@@ -74,7 +72,7 @@ export async function listApkeepVersions(
   try {
     const { stdout } = await execFileAsync('apkeep', args, {
       env: childEnv,
-      timeout: SOURCE_TIMEOUT_MS,
+      timeout: 30_000,
       maxBuffer: 1024 * 1024 * 2,
     });
     const versions = stdout
@@ -90,7 +88,7 @@ export async function listApkeepVersions(
 }
 
 async function runApkeepAttempt(params: {
-  source: string;
+  source: 'apk-pure' | 'f-droid';
   ctx: ProviderDownloadContext;
   outDir: string;
   childEnv: NodeJS.ProcessEnv;
@@ -106,42 +104,20 @@ async function runApkeepAttempt(params: {
   const args = ['-a', ctx.packageId, '-d', source];
   if (source === 'apk-pure') {
     args.push('-o', `acknowledge_dangers=true,arch=${targetArch}`);
-  } else if (
-    source === 'google-play' &&
-    process.env.APKEEP_PLAY_EMAIL &&
-    process.env.APKEEP_PLAY_TOKEN
-  ) {
-    args.push('-e', process.env.APKEEP_PLAY_EMAIL, '-t', process.env.APKEEP_PLAY_TOKEN);
   }
   args.push(outDir);
 
-  const perSourceController = new AbortController();
-  let sourceTimedOut = false;
-  const sourceTimer = setTimeout(() => {
-    sourceTimedOut = true;
-    perSourceController.abort(new Error(`${source} (${targetArch}) timed out after 30s`));
-  }, SOURCE_TIMEOUT_MS);
-
-  const combinedSignal = AbortSignal.any([ctx.signal, perSourceController.signal]);
-
-  try {
-    const { stdout } = await execFileAsync('apkeep', args, {
-      env: childEnv,
-      timeout: SOURCE_TIMEOUT_MS,
-      signal: combinedSignal,
-      maxBuffer: 1024 * 1024 * 4,
-    });
-    return { ok: true, stdout };
-  } catch (err) {
-    if (sourceTimedOut) {
-      return { ok: false, timedOut: true, error: `Timed out after 30s` };
-    }
-    const execErr = err as { stderr?: string; stdout?: string; message?: string };
-    const detail = execErr.stderr?.trim() || execErr.stdout?.trim() || execErr.message || String(err);
-    return { ok: false, error: summarizeSingleLineError(detail) };
-  } finally {
-    clearTimeout(sourceTimer);
-  }
+  return runCommandWithActivityTimeout({
+    command: 'apkeep',
+    args,
+    outDir,
+    env: childEnv,
+    signal: ctx.signal,
+    sourceLabel: `apkeep (${source})`,
+    stallTimeoutMs: APKEEP_STALL_TIMEOUT_MS,
+    maxDurationMs: source === 'apk-pure' ? APKEEP_MAX_DURATION_MS : 60_000,
+    onProgress: ctx.onProgress,
+  });
 }
 
 export const apkeepProvider: ApkProvider = {
@@ -149,11 +125,11 @@ export const apkeepProvider: ApkProvider = {
   name: 'apkeep',
 
   async checkAvailable(): Promise<boolean> {
-    return hasBinary('apkeep');
+    return hasApkeepBinary();
   },
 
   async download(ctx: ProviderDownloadContext): Promise<ProviderDownloadResult> {
-    const installed = await hasBinary('apkeep');
+    const installed = await hasApkeepBinary();
     if (!installed) {
       return {
         success: false,
@@ -161,11 +137,8 @@ export const apkeepProvider: ApkProvider = {
       };
     }
 
-    // Order strictly: apk-pure (30s) first, then f-droid (30s), then optional google-play if configured
-    const sourcesToTry = ['apk-pure', 'f-droid'];
-    if (process.env.APKEEP_PLAY_EMAIL && process.env.APKEEP_PLAY_TOKEN) {
-      sourcesToTry.push('google-play');
-    }
+    const sourcesToTry: Array<'apk-pure' | 'f-droid'> = ['apk-pure', 'f-droid'];
+    const dispatcher = createProxyDispatcher(ctx.proxyUrl);
 
     const childEnv: NodeJS.ProcessEnv = { ...process.env };
     if (ctx.proxyUrl) {
@@ -183,10 +156,31 @@ export const apkeepProvider: ApkProvider = {
       }
 
       const source = sourcesToTry[i];
+
+      // Pre-check F-Droid API via HEAD request before invoking apkeep -d f-droid
+      if (source === 'f-droid') {
+        ctx.onProgress(
+          45,
+          'جاري التحقق من وجود الحزمة في فهرس F-Droid...',
+          'Checking F-Droid index via HEAD request...',
+        );
+        const fdroidHead = await checkFdroidPackageExists(ctx.packageId, dispatcher, ctx.signal);
+        if (!fdroidHead.exists) {
+          subErrors.push(
+            `f-droid: skipped (${fdroidHead.error || `HTTP ${fdroidHead.status}`} — not in F-Droid index)`,
+          );
+          continue;
+        }
+      }
+
       ctx.onProgress(
-        20 + i * 12,
-        `جاري المحاولة عبر apkeep (${source} — مهلة 30 ثانية)...`,
-        `Trying apkeep (${source} — 30s timeout)...`,
+        18 + i * 25,
+        source === 'apk-pure'
+          ? 'جاري التحميل عبر apkeep (apk-pure)...'
+          : 'جاري المحاولة عبر apkeep (f-droid)...',
+        source === 'apk-pure'
+          ? 'Downloading via apkeep (apk-pure, activity-based timeout)...'
+          : 'Downloading via apkeep (f-droid)...',
       );
 
       const sourceDir = path.join(ctx.workDir, source);
@@ -201,7 +195,7 @@ export const apkeepProvider: ApkProvider = {
         /could not be extracted/i.test(attempt.error || '')
       ) {
         ctx.onProgress(
-          26 + i * 12,
+          48,
           'إعادة محاولة f-droid مرة واحدة بعد خطأ الاستخراج...',
           'Retrying f-droid once after extraction error...',
         );
@@ -253,8 +247,6 @@ export const apkeepProvider: ApkProvider = {
       }
 
       // If user requested Standard APK ("apk") and downloaded archive is actually a split XAPK:
-      // 1. Try armeabi-v7a via apk-pure as an alternative to find a single standalone APK
-      // 2. Otherwise keep checking f-droid for a standalone APK, and fall back to this XAPK if none exists
       if (ctx.preferredFormat === 'apk' && bundled.isSplitArchive) {
         if (!pendingXapkCandidate) {
           pendingXapkCandidate = {
@@ -274,7 +266,7 @@ export const apkeepProvider: ApkProvider = {
 
         if (source === 'apk-pure' && ctx.arch !== 'armeabi-v7a' && !ctx.signal.aborted) {
           ctx.onProgress(
-            30,
+            35,
             'الملف الناتج مقسّم (XAPK)، جاري تجربة armeabi-v7a كبديل للحصول على APK قياسي...',
             'Downloaded file is split XAPK; trying armeabi-v7a fallback for a single APK...',
           );

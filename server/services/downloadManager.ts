@@ -175,15 +175,26 @@ async function runPipeline(
     workDir = resolveConfinedPath(TMP_BASE_DIR, jobId);
     fs.mkdirSync(workDir, { recursive: true });
 
+    const googlePlayConfigured = Boolean(
+      process.env.GOOGLE_EMAIL?.trim() && process.env.GOOGLE_AAS_TOKEN?.trim(),
+    );
+
     const enabledProviders = [...store.providers]
-      .filter((p) => p.enabled)
-      .sort((a, b) => a.priority - b.priority);
+      .filter((p) => {
+        if (p.id === 'gplaycli') return false;
+        if (p.id === 'google-play' && !googlePlayConfigured) return false;
+        return p.enabled;
+      })
+      .sort((a, b) => {
+        if (a.id === 'aurora-dispenser' && b.id !== 'aurora-dispenser') return 1;
+        if (b.id === 'aurora-dispenser' && a.id !== 'aurora-dispenser') return -1;
+        return a.priority - b.priority;
+      });
 
     if (enabledProviders.length === 0) {
       throw new Error('No download providers are currently enabled in Admin settings.');
     }
 
-    const PROVIDER_TIMEOUT_MS = 30_000;
     const proxyUrl = resolveProxyUrlForCountry(params.country, store.proxies);
     const triedProviders: string[] = [];
     const providerErrors: string[] = [];
@@ -194,8 +205,25 @@ async function runPipeline(
 
       triedProviders.push(provider.id);
 
-      // apkeep executes up to 3 internal 30s steps (apk-pure -> armeabi-v7a fallback -> f-droid), so give its wrapper 95s
-      const budgetMs = provider.id === 'apkeep' ? 95_000 : PROVIDER_TIMEOUT_MS;
+      const budgetMs =
+        provider.id === 'apkeep' || provider.id === 'google-play'
+          ? 9 * 60_000
+          : provider.id === 'aurora-dispenser'
+            ? 10_000
+            : 30_000;
+
+      const timeoutLabelAr =
+        provider.id === 'aurora-dispenser'
+          ? 'مهلة 10 ثوانٍ'
+          : provider.id === 'apkeep' || provider.id === 'google-play'
+            ? 'مهلة نشاط 60ث / حد 8د'
+            : 'مهلة 30 ثانية';
+      const timeoutLabelEn =
+        provider.id === 'aurora-dispenser'
+          ? '10s timeout'
+          : provider.id === 'apkeep' || provider.id === 'google-play'
+            ? '60s stall / 8m cap'
+            : '30s timeout';
 
       emitJobEvent(jobId, {
         jobId,
@@ -204,8 +232,8 @@ async function runPipeline(
         percent: Math.min(80, 15 + triedProviders.length * 16),
         activeProvider: provider.id,
         triedProviders: [...triedProviders],
-        messageAr: `جاري محاولة السحب عبر ${provider.name} (مهلة 30 ثانية لكل مصدر)...`,
-        messageEn: `Attempting download via ${provider.name} (30s timeout per source)...`,
+        messageAr: `جاري محاولة السحب عبر ${provider.name} (${timeoutLabelAr})...`,
+        messageEn: `Attempting download via ${provider.name} (${timeoutLabelEn})...`,
       });
 
       const providerSubDir = resolveConfinedPath(workDir, provider.id);
@@ -414,7 +442,7 @@ async function runPipeline(
       }
 
       const rawErr = summarizeSingleLineError(result.error || 'Unknown provider failure');
-      const categoryTag = timedOut ? '[TIMEOUT 30s]' : '[FAILED]';
+      const categoryTag = timedOut ? `[TIMEOUT ${Math.round(budgetMs / 1000)}s]` : '[FAILED]';
       const formattedReason = `${categoryTag} ${provider.name}: ${rawErr}`;
       providerErrors.push(formattedReason);
 
@@ -441,12 +469,9 @@ async function runPipeline(
       status: 'failed',
       percent: 100,
       triedProviders,
-      messageAr:
-        'تعذّر السحب المباشر من الخوادم الحالية. استخدم زر "افتح في Aurora Store" أو أحد المصادر البديلة الـ 12 بالأسفل.',
-      messageEn:
-        'Direct server fallback exhausted. Please use "Open in Aurora Store" or one of the 12 Alternative Sources below.',
+      messageAr: 'تعذّر التحميل المباشر، حمّل من هذه المصادر',
+      messageEn: 'Direct download failed, download from these sources',
       errorCode: 'PROVIDERS_EXHAUSTED',
-      errorDetails: summaryError,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

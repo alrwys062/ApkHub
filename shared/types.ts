@@ -9,6 +9,7 @@ export interface AppSearchResultItem {
   rating: string;
   isFree: boolean;
   priceText: string;
+  categoryType?: 'app' | 'game';
 }
 
 export interface FileAnalysisMetadata {
@@ -65,11 +66,12 @@ export interface AppMetadata {
 }
 
 export interface ProviderConfig {
-  id: 'apkeep' | 'gplayapi' | 'gplaycli' | 'aurora-dispenser';
+  id: 'apkeep' | 'gplayapi' | 'google-play' | 'gplaycli' | 'aurora-dispenser';
   name: string;
   descriptionAr: string;
   descriptionEn: string;
   enabled: boolean;
+  hidden?: boolean;
   priority: number;
   binaryAvailable?: boolean;
   sourcesLabel: string;

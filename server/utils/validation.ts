@@ -52,6 +52,39 @@ export function extractAndValidatePackageId(rawInput: unknown): {
   return { valid: true, packageId: candidate };
 }
 
+/**
+ * Sanitizes free-text app search queries across ALL languages (Arabic, English, Turkish, Cyrillic, CJK, etc.).
+ * Blocks/strips ONLY injection & shell characters (`< > " ' ; \` and shell operators `` ` ``, `$(`, `&&`, `||`, `|`)
+ * without removing valid non-Arabic Unicode characters.
+ */
+export function sanitizeSearchQuery(rawInput: unknown): {
+  valid: boolean;
+  query: string;
+  error?: string;
+} {
+  if (typeof rawInput !== 'string') {
+    return { valid: false, query: '', error: 'Search query must be a string.' };
+  }
+
+  const cleaned = rawInput
+    .replace(/\u0000/g, '')
+    .replace(/\$\(/g, ' ')
+    .replace(/&&|\|\|/g, ' ')
+    .replace(/[<>"';\\`|]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned || cleaned.length > 120) {
+    return {
+      valid: false,
+      query: '',
+      error: 'Search query is empty or exceeds 120 characters.',
+    };
+  }
+
+  return { valid: true, query: cleaned };
+}
+
 export function sanitizeArch(arch: unknown): ArchType {
   return arch === 'armeabi-v7a' ? 'armeabi-v7a' : 'arm64-v8a';
 }

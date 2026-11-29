@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -20,6 +20,11 @@ import type {
   DownloadJobEvent,
   PackageFormat,
 } from '../../shared/types';
+import {
+  ALTERNATIVE_SOURCES,
+  TOP_FALLBACK_SOURCE_IDS,
+  buildAlternativeSourceUrl,
+} from '../../shared/alternativeSources';
 import { buildDownloadFilename } from '../../shared/filename';
 import { ANDROID_VERSIONS } from '../../shared/deviceProfiles';
 import type { Lang } from '../i18n/translations';
@@ -83,6 +88,13 @@ export function AppResultCard({
   const [copiedSha, setCopiedSha] = useState(false);
   const [copiedCert, setCopiedCert] = useState(false);
   const [zoomedShot, setZoomedShot] = useState<string | null>(null);
+  const [searchFilter, setSearchFilter] = useState<'all' | 'app' | 'game'>('all');
+  const [visibleSearchCount, setVisibleSearchCount] = useState(10);
+
+  useEffect(() => {
+    setSearchFilter('all');
+    setVisibleSearchCount(10);
+  }, [searchQuery, searchResults]);
 
   const copyToClipboard = async (value: string, onSuccess: () => void) => {
     try {
@@ -219,78 +231,132 @@ export function AppResultCard({
   }
 
   if (!app && searchResults !== null) {
+    const filteredResults = searchResults.filter((item) => {
+      if (searchFilter === 'all') return true;
+      return (item.categoryType || 'app') === searchFilter;
+    });
+    const visibleResults = filteredResults.slice(0, visibleSearchCount);
+    const hasMore = filteredResults.length > visibleSearchCount;
+
     return (
       <div className="apk-surface-card rounded-3xl p-6 sm:p-7">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-violet-400/15 pb-3">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-violet-400/15 pb-3">
           <h2 className="text-base font-extrabold text-white">
             {t.nameSearchResultsTitle}:{' '}
-            <span className="text-violet-300">"{searchQuery}"</span>
+            <span translate="no" className="notranslate text-violet-300">
+              "{searchQuery}"
+            </span>
           </h2>
           <span className="font-mono text-xs text-slate-400 tabular-nums">
-            {searchResults.length}
+            {filteredResults.length}
           </span>
         </div>
 
-        {searchResults.length === 0 ? (
+        {/* Category Filter Tabs */}
+        <div className="mb-4 flex flex-wrap items-center gap-2">
+          {(
+            [
+              { id: 'all', label: t.filterAll },
+              { id: 'app', label: t.filterApps },
+              { id: 'game', label: t.filterGames },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setSearchFilter(tab.id);
+                setVisibleSearchCount(10);
+              }}
+              className={`rounded-xl px-3 py-1.5 text-xs font-bold transition-colors ${
+                searchFilter === tab.id
+                  ? 'bg-violet-600 text-white'
+                  : 'border border-violet-400/20 bg-[#120d31]/80 text-slate-300 hover:text-white'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {filteredResults.length === 0 ? (
           <p className="py-6 text-center text-sm text-slate-300">{t.nameSearchNoResults}</p>
         ) : (
-          <div className="max-h-[460px] space-y-2.5 overflow-y-auto pe-1">
-            {searchResults.map((item) => (
-              <button
-                key={item.packageId}
-                type="button"
-                disabled={!item.isFree}
-                onClick={() => {
-                  if (item.isFree && onSelectSearchResult) {
-                    onSelectSearchResult(item);
-                  }
-                }}
-                className={`flex w-full items-center gap-3.5 rounded-2xl border p-3 text-start transition-colors ${
-                  item.isFree
-                    ? 'border-violet-400/20 bg-[#120d31]/80 hover:border-blue-400/60 hover:bg-[#17113d]'
-                    : 'cursor-not-allowed border-slate-700/50 bg-[#0d0a24]/60 opacity-65'
-                }`}
-              >
-                <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-violet-400/20 bg-[#0d0923]">
-                  {item.icon ? (
-                    <img
-                      src={item.icon}
-                      alt={item.title}
-                      className="h-full w-full object-cover"
-                      referrerPolicy="no-referrer"
-                    />
-                  ) : (
-                    <Package className="h-6 w-6 text-violet-300" />
-                  )}
-                </div>
+          <div className="space-y-3">
+            <div className="max-h-[460px] space-y-2.5 overflow-y-auto pe-1">
+              {visibleResults.map((item) => (
+                <button
+                  key={item.packageId}
+                  type="button"
+                  disabled={!item.isFree}
+                  onClick={() => {
+                    if (item.isFree && onSelectSearchResult) {
+                      onSelectSearchResult(item);
+                    }
+                  }}
+                  className={`flex w-full items-center gap-3.5 rounded-2xl border p-3 text-start transition-colors ${
+                    item.isFree
+                      ? 'border-violet-400/20 bg-[#120d31]/80 hover:border-blue-400/60 hover:bg-[#17113d]'
+                      : 'cursor-not-allowed border-slate-700/50 bg-[#0d0a24]/60 opacity-65'
+                  }`}
+                >
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-violet-400/20 bg-[#0d0923]">
+                    {item.icon ? (
+                      <img
+                        src={item.icon}
+                        alt={item.title}
+                        className="h-full w-full object-cover"
+                        referrerPolicy="no-referrer"
+                      />
+                    ) : (
+                      <Package className="h-6 w-6 text-violet-300" />
+                    )}
+                  </div>
 
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="truncate text-sm font-bold text-white" title={item.title}>
-                      {item.title}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <div
+                        translate="no"
+                        className="notranslate truncate text-sm font-bold text-white"
+                        title={item.title}
+                      >
+                        {item.title}
+                      </div>
+                      <span
+                        className={`shrink-0 text-[11px] font-bold ${
+                          item.isFree ? 'text-emerald-400' : 'text-rose-300'
+                        }`}
+                      >
+                        {item.isFree ? t.freeBadge : t.paidUnavailableBadge}
+                      </span>
                     </div>
-                    <span
-                      className={`shrink-0 text-[11px] font-bold ${
-                        item.isFree ? 'text-emerald-400' : 'text-rose-300'
-                      }`}
-                    >
-                      {item.isFree ? t.freeBadge : t.paidUnavailableBadge}
-                    </span>
-                  </div>
 
-                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-slate-300">
-                    <span className="truncate text-violet-200/90">{item.developer}</span>
-                    <span aria-hidden="true" className="text-slate-500">
-                      ·
-                    </span>
-                    <span className="inline-flex items-center gap-1 tabular-nums">
-                      <Star className="h-3 w-3 text-amber-400" />
-                      {item.rating}
-                    </span>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-slate-300">
+                      <span translate="no" className="notranslate truncate text-violet-200/90">
+                        {item.developer}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-500">
+                        ·
+                      </span>
+                      <span className="inline-flex items-center gap-1 tabular-nums">
+                        <Star className="h-3 w-3 text-amber-400" />
+                        {item.rating}
+                      </span>
+                    </div>
                   </div>
-                </div>
+                </button>
+              ))}
+            </div>
+
+            {hasMore && (
+              <button
+                type="button"
+                onClick={() => setVisibleSearchCount((prev) => prev + 10)}
+                className="w-full rounded-2xl border border-violet-400/30 bg-[#140f36]/80 py-2.5 text-xs font-bold text-violet-100 transition-colors hover:border-blue-400/60 hover:bg-violet-600/25"
+              >
+                {t.showMoreResults} ({filteredResults.length - visibleSearchCount})
               </button>
-            ))}
+            )}
           </div>
         )}
       </div>
@@ -458,7 +524,7 @@ export function AppResultCard({
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-violet-300">
           <span>{t.storeInfoTitle}</span>
           {app.metadataSource === 'f-droid' && (
-            <span className="font-mono text-slate-400" dir="ltr">
+            <span translate="no" className="notranslate font-mono text-slate-400" dir="ltr">
               F-Droid
             </span>
           )}
@@ -482,7 +548,11 @@ export function AppResultCard({
 
           <div className="min-w-0 flex-1">
             <div className="flex items-start justify-between gap-3">
-              <h2 className="truncate text-xl font-extrabold text-white" title={app.title}>
+              <h2
+                translate="no"
+                className="notranslate truncate text-xl font-extrabold text-white"
+                title={app.title}
+              >
                 {app.title}
               </h2>
               <button
@@ -496,9 +566,11 @@ export function AppResultCard({
             </div>
 
             <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-300">
-              <span className="font-medium text-violet-200">{app.developer}</span>
+              <span translate="no" className="notranslate font-medium text-violet-200">
+                {app.developer}
+              </span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono text-slate-300" dir="ltr">
+              <span translate="no" className="notranslate font-mono text-slate-300" dir="ltr">
                 {app.packageId}
               </span>
             </div>
@@ -509,11 +581,15 @@ export function AppResultCard({
               <span aria-hidden="true" className="text-slate-500">
                 ·
               </span>
-              <span>v{app.version}</span>
+              <span translate="no" className="notranslate">
+                v{app.version}
+              </span>
               <span aria-hidden="true" className="text-slate-500">
                 ·
               </span>
-              <span>{app.androidRequired}</span>
+              <span translate="no" className="notranslate">
+                {app.androidRequired}
+              </span>
               <span aria-hidden="true" className="text-slate-500">
                 ·
               </span>
@@ -534,8 +610,9 @@ export function AppResultCard({
                 <button
                   key={item}
                   type="button"
+                  translate="no"
                   onClick={() => setArch(item)}
-                  className={`rounded-xl border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  className={`notranslate rounded-xl border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
                     arch === item
                       ? 'border-blue-400 bg-blue-600/25 text-white'
                       : 'border-violet-400/20 bg-[#120d30]/70 text-slate-300 hover:border-violet-300/40'
@@ -602,7 +679,9 @@ export function AppResultCard({
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-300 tabular-nums">
               <span className="inline-flex items-center gap-1.5">
                 <span className="text-slate-400">{t.fileTypeLabel}: </span>
-                <span className="font-mono font-bold text-emerald-300">{activeFileFormat}</span>
+                <span translate="no" className="notranslate font-mono font-bold text-emerald-300">
+                  {activeFileFormat}
+                </span>
                 {!isPrepared && (
                   <span className="inline-flex items-center gap-1 rounded-md border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
                     ~ {t.expectedBadge}
@@ -619,13 +698,17 @@ export function AppResultCard({
                 </span>
               </span>
             </div>
-            <span className="font-mono text-[11px] text-slate-400" dir="ltr">
+            <span translate="no" className="notranslate font-mono text-[11px] text-slate-400" dir="ltr">
               {preparedResult?.actualArch || arch}
             </span>
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
             <span className="font-semibold text-slate-400">{t.finalFilenameLabel}:</span>
-            <span className="truncate font-mono font-semibold text-violet-200 select-text" dir="ltr">
+            <span
+              translate="no"
+              className="notranslate truncate font-mono font-semibold text-violet-200 select-text"
+              dir="ltr"
+            >
               {previewFilename}
             </span>
           </div>
@@ -696,44 +779,65 @@ export function AppResultCard({
           )}
         </div>
 
-        {/* Live SSE Preparation Progress */}
+        {/* Live SSE Preparation Progress OR Clean Fallback Card on Exhaustion */}
         {downloadJob && (!isPrepared || downloadJob.status === 'failed' || isDownloading) && (
-          <div className="mt-5 rounded-2xl border border-violet-400/20 bg-[#0d0923]/85 p-4">
-            <div className="flex items-center justify-between text-xs font-semibold">
-              <span className="text-slate-200">
-                {lang === 'ar' ? downloadJob.messageAr : downloadJob.messageEn}
-              </span>
-              <span className="font-mono text-blue-300 tabular-nums">{downloadJob.percent}%</span>
+          downloadJob.status === 'failed' ? (
+            <div className="mt-5 rounded-2xl border border-amber-400/30 bg-[#0d0923]/90 p-4">
+              <div className="flex items-center gap-2.5 text-sm font-bold text-amber-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
+                <span>{t.directFailedTitle}</span>
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                {TOP_FALLBACK_SOURCE_IDS.map((id) => {
+                  const src = ALTERNATIVE_SOURCES.find((s) => s.id === id);
+                  if (!src) return null;
+                  const href = buildAlternativeSourceUrl(src, app.packageId, app.title);
+                  return (
+                    <a
+                      key={src.id}
+                      href={href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      translate="no"
+                      className="notranslate flex items-center justify-center gap-1.5 rounded-xl border border-violet-400/30 bg-[#151038]/90 px-3 py-2 text-xs font-bold text-white transition-colors hover:border-blue-400/70 hover:bg-violet-600/25"
+                    >
+                      <span>{src.name}</span>
+                      <ExternalLink className="h-3 w-3 shrink-0 text-blue-300" />
+                    </a>
+                  );
+                })}
+              </div>
             </div>
+          ) : (
+            <div className="mt-5 rounded-2xl border border-violet-400/20 bg-[#0d0923]/85 p-4">
+              <div className="flex items-center justify-between text-xs font-semibold">
+                <span className="text-slate-200">
+                  {lang === 'ar' ? downloadJob.messageAr : downloadJob.messageEn}
+                </span>
+                <span className="font-mono text-blue-300 tabular-nums">{downloadJob.percent}%</span>
+              </div>
 
-            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
-              <div
-                className={`h-full rounded-full transition-all duration-300 ${
-                  downloadJob.status === 'failed'
-                    ? 'bg-rose-500'
-                    : downloadJob.status === 'completed'
+              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    downloadJob.status === 'completed'
                       ? 'bg-emerald-500'
                       : 'bg-gradient-to-r from-violet-500 to-blue-500'
-                }`}
-                style={{ width: `${downloadJob.percent}%` }}
-              />
-            </div>
-
-            {downloadJob.triedProviders.length > 0 && (
-              <div className="mt-2 text-[11px] text-slate-400">
-                {lang === 'ar' ? 'المصادر المجربة: ' : 'Tried providers: '}
-                <span className="font-mono text-slate-300">
-                  {downloadJob.triedProviders.join(' → ')}
-                </span>
+                  }`}
+                  style={{ width: `${downloadJob.percent}%` }}
+                />
               </div>
-            )}
 
-            {downloadJob.status === 'failed' && downloadJob.errorDetails && (
-              <p className="mt-2 text-xs leading-relaxed text-amber-200/90">
-                {downloadJob.errorDetails}
-              </p>
-            )}
-          </div>
+              {downloadJob.triedProviders.length > 0 && (
+                <div className="mt-2 text-[11px] text-slate-400">
+                  {lang === 'ar' ? 'المصادر المجربة: ' : 'Tried providers: '}
+                  <span translate="no" className="notranslate font-mono text-slate-300">
+                    {downloadJob.triedProviders.join(' → ')}
+                  </span>
+                </div>
+              )}
+            </div>
+          )
         )}
 
         {/* Store Screenshots Strip */}
@@ -793,14 +897,22 @@ export function AppResultCard({
           <div className="mt-4 grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
             <div className="rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2.5">
               <div className="text-[11px] font-semibold text-slate-400">{t.filePkgNameLabel}</div>
-              <div className="mt-0.5 truncate font-mono font-bold text-white select-text" dir="ltr">
+              <div
+                translate="no"
+                className="notranslate mt-0.5 truncate font-mono font-bold text-white select-text"
+                dir="ltr"
+              >
                 {fileInfo?.filePackageName || app.packageId}
               </div>
             </div>
 
             <div className="rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2.5 tabular-nums">
               <div className="text-[11px] font-semibold text-slate-400">{t.fileVersionLabel}</div>
-              <div className="mt-0.5 font-mono font-bold text-white select-text" dir="ltr">
+              <div
+                translate="no"
+                className="notranslate mt-0.5 font-mono font-bold text-white select-text"
+                dir="ltr"
+              >
                 {extractedVersion ? `v${extractedVersion}` : '—'}
                 {fileInfo?.versionCode ? (
                   <span className="ms-2 text-[11px] font-normal text-slate-300">
@@ -812,14 +924,24 @@ export function AppResultCard({
 
             <div className="rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2.5 tabular-nums">
               <div className="text-[11px] font-semibold text-slate-400">{t.fileSdkLabel}</div>
-              <div className="mt-0.5 font-mono font-semibold text-violet-200" dir="ltr">
+              <div
+                translate="no"
+                className="notranslate mt-0.5 font-mono font-semibold text-violet-200"
+                dir="ltr"
+              >
                 minSdk {fileInfo?.minSdk ?? '—'} · targetSdk {fileInfo?.targetSdk ?? '—'}
               </div>
             </div>
 
             <div className="rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2.5">
               <div className="text-[11px] font-semibold text-slate-400">{t.fileLibArchsLabel}</div>
-              <div className="mt-0.5 font-mono font-semibold text-blue-200" dir="ltr">
+              <div
+                translate="no"
+                className={`mt-0.5 font-mono font-semibold text-blue-200 ${
+                  fileInfo?.libArchs && fileInfo.libArchs.length > 0 ? 'notranslate' : ''
+                }`}
+                dir={fileInfo?.libArchs && fileInfo.libArchs.length > 0 ? 'ltr' : undefined}
+              >
                 {fileInfo?.libArchs && fileInfo.libArchs.length > 0
                   ? fileInfo.libArchs.join(', ')
                   : t.fileNoNativeLibs}
@@ -828,14 +950,18 @@ export function AppResultCard({
 
             <div className="rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2.5 tabular-nums">
               <div className="text-[11px] font-semibold text-slate-400">{t.fileTypeLabel}</div>
-              <div className="mt-0.5 font-mono font-bold text-emerald-300" dir="ltr">
+              <div
+                translate="no"
+                className="notranslate mt-0.5 font-mono font-bold text-emerald-300"
+                dir="ltr"
+              >
                 {preparedResult.format}
               </div>
             </div>
 
             <div className="rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2.5 tabular-nums">
               <div className="text-[11px] font-semibold text-slate-400">{t.fileSizeLabel}</div>
-              <div className="mt-0.5 font-mono font-bold text-white" dir="ltr">
+              <div translate="no" className="notranslate mt-0.5 font-mono font-bold text-white" dir="ltr">
                 {realSizeMb}{' '}
                 <span className="text-[11px] font-normal text-slate-400">
                   ({formatBytes(preparedResult.sizeBytes)})
@@ -848,7 +974,11 @@ export function AppResultCard({
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2.5 text-xs">
             <div className="min-w-0 flex-1">
               <div className="text-[11px] font-semibold text-slate-400">{t.finalFilenameLabel}</div>
-              <div className="truncate font-mono font-semibold text-violet-200 select-text" dir="ltr">
+              <div
+                translate="no"
+                className="notranslate truncate font-mono font-semibold text-violet-200 select-text"
+                dir="ltr"
+              >
                 {activeFilename}
               </div>
             </div>
@@ -911,7 +1041,7 @@ export function AppResultCard({
             {displaySourceLabel && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2 text-xs">
                 <span className="font-semibold text-slate-400">{t.sourceUsedLabel}:</span>
-                <span className="font-mono font-semibold text-blue-300" dir="ltr">
+                <span translate="no" className="notranslate font-mono font-semibold text-blue-300" dir="ltr">
                   {displaySourceLabel}
                 </span>
               </div>
@@ -928,7 +1058,11 @@ export function AppResultCard({
               <div className="flex items-center justify-between gap-3 rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2.5 text-xs">
                 <div className="min-w-0">
                   <span className="font-semibold text-slate-400">{t.sha256Label}: </span>
-                  <span className="block truncate font-mono text-emerald-300 tabular-nums select-text" dir="ltr">
+                  <span
+                    translate="no"
+                    className="notranslate block truncate font-mono text-emerald-300 tabular-nums select-text"
+                    dir="ltr"
+                  >
                     {activeSha}
                   </span>
                 </div>
@@ -948,7 +1082,11 @@ export function AppResultCard({
                 <div className="min-w-0">
                   <span className="font-semibold text-slate-400">{t.certSha256Label}: </span>
                   {activeCertSha ? (
-                    <span className="block truncate font-mono text-violet-200 tabular-nums select-text" dir="ltr">
+                    <span
+                      translate="no"
+                      className="notranslate block truncate font-mono text-violet-200 tabular-nums select-text"
+                      dir="ltr"
+                    >
                       {activeCertSha}
                     </span>
                   ) : (

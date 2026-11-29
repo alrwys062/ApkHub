@@ -55,7 +55,7 @@ export default function App() {
   >([
     { id: 'apkeep', name: 'apkeep', enabled: true, priority: 1 },
     { id: 'gplayapi', name: 'gplayapi', enabled: true, priority: 2 },
-    { id: 'gplaycli', name: 'gplaycli', enabled: true, priority: 3 },
+    { id: 'google-play', name: 'google-play', enabled: false, priority: 3 },
     { id: 'aurora-dispenser', name: 'Aurora', enabled: true, priority: 4 },
   ]);
 
@@ -97,7 +97,7 @@ export default function App() {
             setTurnstileSiteKey(data.turnstileSiteKey);
           }
           if (Array.isArray(data.providers) && data.providers.length > 0) {
-            setProvidersOrder(data.providers);
+            setProvidersOrder(data.providers.filter((p) => p.id !== 'gplaycli'));
           }
         },
       )
@@ -381,7 +381,9 @@ export default function App() {
               alt="APK Hub"
               className="h-8 w-8 rounded-lg object-cover"
             />
-            <span>{t.brand}</span>
+            <span translate="no" className="notranslate">
+              {t.brand}
+            </span>
           </button>
 
           {/* Zone 2: Clean Single-Line Nav Links */}
@@ -496,14 +498,18 @@ export default function App() {
                       {inputClass.kind === 'package' ? (
                         <>
                           <span className="text-slate-400">{t.extractedLabel}</span>
-                          <span className="font-mono font-bold text-emerald-300" dir="ltr">
+                          <span
+                            translate="no"
+                            className="notranslate font-mono font-bold text-emerald-300"
+                            dir="ltr"
+                          >
                             {inputClass.packageId}
                           </span>
                         </>
                       ) : inputClass.kind === 'name' ? (
                         <>
                           <span className="text-slate-400">{t.nameSearchHintLabel}</span>
-                          <span className="font-semibold text-blue-300">
+                          <span translate="no" className="notranslate font-semibold text-blue-300">
                             {inputClass.query}
                           </span>
                         </>
@@ -521,8 +527,9 @@ export default function App() {
                     <button
                       key={ex.pkg}
                       type="button"
+                      translate="no"
                       onClick={() => handleQuickExample(ex.pkg)}
-                      className="rounded-lg border border-violet-400/20 bg-[#151038]/80 px-2.5 py-1.5 font-medium text-slate-200 transition-colors hover:border-blue-400/50 hover:text-white whitespace-nowrap"
+                      className="notranslate rounded-lg border border-violet-400/20 bg-[#151038]/80 px-2.5 py-1.5 font-medium text-slate-200 transition-colors hover:border-blue-400/50 hover:text-white whitespace-nowrap"
                     >
                       {ex.label}
                     </button>
@@ -585,7 +592,8 @@ export default function App() {
                     {providersOrder.map((p, idx) => (
                       <div key={p.id} className="flex items-center gap-2">
                         <span
-                          className={`rounded-lg border px-2.5 py-1 font-mono ${
+                          translate="no"
+                          className={`notranslate rounded-lg border px-2.5 py-1 font-mono ${
                             p.enabled
                               ? 'border-violet-400/30 bg-[#16103a] text-violet-200'
                               : 'border-slate-700 bg-slate-900/50 text-slate-500 line-through'
@@ -638,6 +646,7 @@ export default function App() {
                 appMeta?.packageId ||
                 (inputClass.kind === 'package' ? inputClass.packageId : '')
               }
+              appTitle={appMeta?.title || ''}
             />
           </>
         )}

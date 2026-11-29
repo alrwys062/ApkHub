@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
-import { ALTERNATIVE_SOURCES } from '../../shared/alternativeSources.ts';
+import { fetch as undiciFetch } from 'undici';
+import { ALTERNATIVE_SOURCES, buildAlternativeSourceUrl } from '../../shared/alternativeSources.ts';
 import { ANDROID_VERSIONS, DEVICE_PROFILES, SUPPORTED_COUNTRIES } from '../../shared/deviceProfiles.ts';
 import {
   appendLog,
@@ -18,6 +19,7 @@ import {
 import { cleanupExpiredCache, getCacheEntryByKey, listCacheEntries } from '../utils/cache.ts';
 import { buildContentDisposition } from '../utils/bundler.ts';
 import { getProvidersAvailability } from '../providers/registry.ts';
+import { hasGooglePlayCredentials } from '../providers/googlePlayApkeepProvider.ts';
 import { AppNotFoundError, lookupAppMetadata, PaidAppError } from '../services/playMetadata.ts';
 import { searchPlayApps } from '../services/playSearch.ts';
 import { getJobRecord, startDownloadJob } from '../services/downloadManager.ts';
@@ -29,9 +31,64 @@ import {
   sanitizeArch,
   sanitizeCountry,
   sanitizeDeviceProfileId,
+  sanitizeSearchQuery,
   validateProxyUrl,
   verifyTurnstileToken,
 } from '../utils/validation.ts';
+
+interface SourceVerifyCacheRecord {
+  expiresAt: number;
+  results: Array<{ id: string; url: string; ok: boolean; status: number }>;
+}
+
+const sourceVerifyCache = new Map<string, SourceVerifyCacheRecord>();
+const SOURCE_VERIFY_TTL_MS = 10 * 60 * 1000;
+
+async function verifySingleAlternativeUrl(
+  url: string,
+): Promise<{ ok: boolean; status: number }> {
+  const headers = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  };
+
+  try {
+    let res = await undiciFetch(url, {
+      method: 'HEAD',
+      headers,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(4500),
+    });
+
+    if (res.status === 405 || res.status === 501) {
+      res = await undiciFetch(url, {
+        method: 'GET',
+        headers,
+        redirect: 'follow',
+        signal: AbortSignal.timeout(4500),
+      });
+    }
+
+    // 2xx/3xx = open; 403/429/503 = Cloudflare/WAF interactive browser protection;
+    // Uptodown Varnish shields datacenter IPs with 404/410 + x-edge-control-remove header
+    const isUptodownEdgeShield =
+      url.includes('uptodown.com') &&
+      (res.status === 410 ||
+        (res.status === 404 && Boolean(res.headers.get('x-edge-control-remove'))));
+
+    const isWorking =
+      (res.status >= 200 && res.status < 400) ||
+      res.status === 403 ||
+      res.status === 429 ||
+      res.status === 503 ||
+      isUptodownEdgeShield;
+
+    return { ok: isWorking, status: res.status };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
 
 export function createApiRouter(): express.Router {
   const router = express.Router();
@@ -76,16 +133,22 @@ export function createApiRouter(): express.Router {
 
   router.get('/config', (_req, res) => {
     const store = getStore();
+    const googlePlayReady = hasGooglePlayCredentials();
     res.json({
       turnstileSiteKey: process.env.VITE_TURNSTILE_SITE_KEY?.trim() || '',
       turnstileRequired: Boolean(process.env.TURNSTILE_SECRET_KEY?.trim()),
       cacheTtlHours: store.cacheSettings.ttlHours,
       providers: [...store.providers]
-        .sort((a, b) => a.priority - b.priority)
+        .filter((p) => p.id !== 'gplaycli' && !p.hidden)
+        .sort((a, b) => {
+          if (a.id === 'aurora-dispenser' && b.id !== 'aurora-dispenser') return 1;
+          if (b.id === 'aurora-dispenser' && a.id !== 'aurora-dispenser') return -1;
+          return a.priority - b.priority;
+        })
         .map((p) => ({
           id: p.id,
           name: p.name,
-          enabled: p.enabled,
+          enabled: p.id === 'google-play' ? p.enabled && googlePlayReady : p.enabled,
           priority: p.priority,
           sourcesLabel: p.sourcesLabel,
         })),
@@ -101,12 +164,57 @@ export function createApiRouter(): express.Router {
     });
   });
 
+  router.get('/sources/verify', lookupLimiter, async (req, res) => {
+    const rawPkg = typeof req.query.packageId === 'string' ? req.query.packageId.trim() : '';
+    const pkgCheck = extractAndValidatePackageId(rawPkg);
+    const safePackageId = pkgCheck.valid ? pkgCheck.packageId : 'org.mozilla.firefox';
+
+    const rawTitle = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const safeTitleCheck = rawTitle ? sanitizeSearchQuery(rawTitle) : { valid: false, query: '' };
+    const safeTitle = safeTitleCheck.valid ? safeTitleCheck.query : '';
+
+    const cacheKey = `${safePackageId.toLowerCase()}::${safeTitle.toLowerCase()}`;
+    const now = Date.now();
+    const cached = sourceVerifyCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.json({ verifiedSources: cached.results, fromCache: true });
+      return;
+    }
+
+    const checks = await Promise.all(
+      ALTERNATIVE_SOURCES.map(async (source) => {
+        const url = buildAlternativeSourceUrl(source, safePackageId, safeTitle);
+        const probe = await verifySingleAlternativeUrl(url);
+        return {
+          id: source.id,
+          url,
+          ok: probe.ok,
+          status: probe.status,
+        };
+      }),
+    );
+
+    if (sourceVerifyCache.size >= 100) {
+      const oldest = sourceVerifyCache.keys().next().value;
+      if (oldest) sourceVerifyCache.delete(oldest);
+    }
+    sourceVerifyCache.set(cacheKey, {
+      expiresAt: now + SOURCE_VERIFY_TTL_MS,
+      results: checks,
+    });
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.json({ verifiedSources: checks, fromCache: false });
+  });
+
   router.get('/search', lookupLimiter, async (req, res) => {
-    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
     const safeLang = req.query.lang === 'en' ? 'en' : 'ar';
     const safeCountry = sanitizeCountry(req.query.country);
+    const queryCheck = sanitizeSearchQuery(req.query.q);
 
-    if (!rawQuery || rawQuery.length > 120) {
+    if (!queryCheck.valid) {
       res.status(400).json({
         error:
           safeLang === 'ar'
@@ -119,14 +227,14 @@ export function createApiRouter(): express.Router {
 
     try {
       const { results, fromCache } = await searchPlayApps({
-        query: rawQuery,
+        query: queryCheck.query,
         lang: safeLang,
         country: safeCountry,
       });
       res.json({
         results,
         fromCache,
-        query: rawQuery,
+        query: queryCheck.query,
         lang: safeLang,
         country: safeCountry,
       });
@@ -135,7 +243,7 @@ export function createApiRouter(): express.Router {
       appendLog({
         level: 'error',
         source: 'search',
-        message: `Name search failed for "${rawQuery}" (${safeLang}/${safeCountry}): ${msg}`,
+        message: `Name search failed for "${queryCheck.query}" (${safeLang}/${safeCountry}): ${msg}`,
       });
       res.status(502).json({
         error:
@@ -505,6 +613,8 @@ export function createApiRouter(): express.Router {
       envOverrides[c.code] = Boolean(process.env[`PROXY_${c.code}`]?.trim());
     }
 
+    const googlePlayReady = hasGooglePlayCredentials();
+
     res.json({
       stats: {
         ...store.stats,
@@ -514,7 +624,18 @@ export function createApiRouter(): express.Router {
       providers: store.providers
         .map((p) => ({
           ...p,
-          binaryAvailable: availability[p.id] ?? false,
+          enabled:
+            p.id === 'gplaycli'
+              ? false
+              : p.id === 'google-play'
+                ? p.enabled && googlePlayReady
+                : p.enabled,
+          binaryAvailable:
+            p.id === 'gplaycli'
+              ? false
+              : p.id === 'google-play'
+                ? Boolean(availability[p.id] && googlePlayReady)
+                : (availability[p.id] ?? false),
         }))
         .sort((a, b) => a.priority - b.priority),
       blockedPackages: store.blockedPackages,
@@ -538,6 +659,18 @@ export function createApiRouter(): express.Router {
     const target = store.providers.find((p) => p.id === id);
     if (!target) {
       res.status(404).json({ error: 'Provider not found.' });
+      return;
+    }
+    if (target.id === 'gplaycli') {
+      target.enabled = false;
+      saveStore();
+      res.status(400).json({ error: 'gplaycli is permanently disabled and cannot be enabled.' });
+      return;
+    }
+    if (target.id === 'google-play' && enabled === true && !hasGooglePlayCredentials()) {
+      res.status(400).json({
+        error: 'GOOGLE_EMAIL and GOOGLE_AAS_TOKEN environment variables are required to enable google-play.',
+      });
       return;
     }
     if (typeof enabled === 'boolean') target.enabled = enabled;

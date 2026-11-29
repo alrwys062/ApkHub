@@ -1,12 +1,14 @@
 import type { ApkProvider } from './types.ts';
 import { apkeepProvider } from './apkeepProvider.ts';
 import { gplayapiProvider } from './gplayapiProvider.ts';
+import { googlePlayApkeepProvider } from './googlePlayApkeepProvider.ts';
 import { gplaycliProvider } from './gplaycliProvider.ts';
 import { auroraDispenserProvider } from './auroraDispenserProvider.ts';
 
 export const PROVIDERS_MAP: Record<ApkProvider['id'], ApkProvider> = {
   apkeep: apkeepProvider,
   gplayapi: gplayapiProvider,
+  'google-play': googlePlayApkeepProvider,
   gplaycli: gplaycliProvider,
   'aurora-dispenser': auroraDispenserProvider,
 };
