@@ -48,6 +48,59 @@ function extractAfInitData(html: string): string[] {
   return blocks;
 }
 
+function parseEstimatedPlaySizeBytes(fullAfText: string): number | null {
+  const match = fullAfText.match(/(\d+(?:\.\d+)?)\s*(GB|MB|KB|G|M)\b/i);
+  if (!match) return null;
+  const num = Number(match[1]);
+  const unit = match[2].toUpperCase();
+  if (!Number.isFinite(num) || num <= 0) return null;
+  let bytes = 0;
+  if (unit === 'GB' || unit === 'G') bytes = Math.round(num * 1024 * 1024 * 1024);
+  else if (unit === 'MB' || unit === 'M') bytes = Math.round(num * 1024 * 1024);
+  else if (unit === 'KB') bytes = Math.round(num * 1024);
+  // Sanity bounds: 50 KB to 4 GB
+  if (bytes < 50 * 1024 || bytes > 4 * 1024 * 1024 * 1024) return null;
+  return bytes;
+}
+
+async function fetchEnglishTitleFromPlay(
+  packageId: string,
+  country: string,
+  dispatcher: ReturnType<typeof createProxyDispatcher>,
+): Promise<string | null> {
+  try {
+    const url = `https://play.google.com/store/apps/details?id=${encodeURIComponent(packageId)}&hl=en&gl=${encodeURIComponent(country)}`;
+    const res = await undiciFetch(url, {
+      dispatcher,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const $ = cheerio.load(html);
+    for (const el of $('script[type="application/ld+json"]').toArray()) {
+      try {
+        const parsed = JSON.parse($(el).text()) as JsonLdApp & { '@type'?: string };
+        if ((parsed['@type'] === 'SoftwareApplication' || parsed.name) && parsed.name) {
+          return parsed.name.trim();
+        }
+      } catch {
+        // ignore invalid json-ld
+      }
+    }
+    const h1 = $('h1[itemprop="name"]').first().text().trim();
+    if (h1) return h1;
+    const og = $('meta[property="og:title"]').attr('content')?.replace(/\s*-\s*Apps on Google Play.*$/i, '').trim();
+    return og || null;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchFromGooglePlay(
   packageId: string,
   country: string,
@@ -60,15 +113,20 @@ async function fetchFromGooglePlay(
   const hl = lang === 'ar' ? 'ar' : 'en';
   const url = `https://play.google.com/store/apps/details?id=${encodeURIComponent(packageId)}&hl=${hl}&gl=${encodeURIComponent(country)}`;
 
-  const res = await undiciFetch(url, {
-    dispatcher,
-    headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-      'Accept-Language': hl === 'ar' ? 'ar,en-US;q=0.9,en;q=0.8' : 'en-US,en;q=0.9',
-    },
-    signal: AbortSignal.timeout(15_000),
-  });
+  const [res, enTitleResult] = await Promise.all([
+    undiciFetch(url, {
+      dispatcher,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': hl === 'ar' ? 'ar,en-US;q=0.9,en;q=0.8' : 'en-US,en;q=0.9',
+      },
+      signal: AbortSignal.timeout(15_000),
+    }),
+    hl !== 'en'
+      ? fetchEnglishTitleFromPlay(packageId, country, dispatcher)
+      : Promise.resolve(null),
+  ]);
 
   if (res.status === 404) {
     return null;
@@ -193,6 +251,11 @@ async function fetchFromGooglePlay(
   }
 
   const size = '';
+  const estimatedSizeBytes = parseEstimatedPlaySizeBytes(fullAfText);
+  const resolvedTitleEn =
+    hl === 'en'
+      ? title
+      : enTitleResult || (!/[\u0600-\u06FF]/.test(title) ? title : undefined);
 
   let androidRequired = 'Android 7.0+';
   const androidMatch = fullAfText.match(/(\d+(?:\.\d+)?)\s*(?:and up|أو أحدث)/i);
@@ -228,9 +291,11 @@ async function fetchFromGooglePlay(
   return {
     packageId,
     title,
+    titleEn: resolvedTitleEn,
     developer,
     version,
     size,
+    estimatedSizeBytes,
     updatedOn: updatedOn || (hl === 'ar' ? 'حديث' : 'Recent'),
     androidRequired,
     installs,
@@ -314,10 +379,12 @@ async function fetchFromFDroid(packageId: string, country: string, lang: string)
     return {
       packageId,
       title,
+      titleEn: !/[\u0600-\u06FF]/.test(title) ? title : undefined,
       developer: 'F-Droid Open Source',
       version: latest.versionName || '1.0',
       versionCode: latest.versionCode ? String(latest.versionCode) : undefined,
       size: '',
+      estimatedSizeBytes: null,
       updatedOn: lang === 'ar' ? 'إصدار مفتوح المصدر' : 'FOSS Release',
       androidRequired: 'Android 6.0+',
       installs: 'FOSS',

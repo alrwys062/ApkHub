@@ -30,6 +30,17 @@ import { ReportModal } from './components/ReportModal';
 
 type ActiveView = 'home' | 'help' | 'legal' | 'admin';
 
+const SESSION_JOB_KEY = 'apkhub_active_job';
+
+interface PersistedJobSession {
+  jobId: string;
+  packageId: string;
+  arch: ArchType;
+  androidApi: number;
+  format: PackageFormat;
+  appMeta: AppMetadata;
+}
+
 const QUICK_EXAMPLES = [
   { label: 'Firefox', pkg: 'org.mozilla.firefox' },
   { label: 'VLC', pkg: 'org.videolan.vlc' },
@@ -90,6 +101,85 @@ export default function App() {
     }
   };
 
+  const saveActiveJobSession = (session: PersistedJobSession) => {
+    try {
+      window.sessionStorage.setItem(SESSION_JOB_KEY, JSON.stringify(session));
+    } catch {
+      // ignore storage quota / privacy mode restrictions
+    }
+  };
+
+  const clearActiveJobSession = () => {
+    try {
+      window.sessionStorage.removeItem(SESSION_JOB_KEY);
+    } catch {
+      // ignore
+    }
+  };
+
+  const startPollingForJob = (activeJobId: string) => {
+    stopDownloadPolling();
+    let consecutiveFailures = 0;
+
+    const pollOnce = async () => {
+      if (pollAbortRef.current) {
+        pollAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      pollAbortRef.current = controller;
+
+      try {
+        const statusRes = await fetch(
+          `/api/download/status/${encodeURIComponent(activeJobId)}`,
+          { signal: controller.signal, cache: 'no-store' },
+        );
+        if (!statusRes.ok) {
+          consecutiveFailures += 1;
+          if (statusRes.status === 404 || consecutiveFailures >= 5) {
+            stopDownloadPolling();
+            clearActiveJobSession();
+            setIsDownloading(false);
+            setDownloadJob((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    status: 'failed',
+                    stageLabelAr: 'فشل',
+                    stageLabelEn: 'Failed',
+                    messageAr: 'انتهت صلاحية مهمة التحميل أو تعذّر متابعة الحالة.',
+                    messageEn: 'Download job expired or status polling failed.',
+                  }
+                : null,
+            );
+          }
+          return;
+        }
+
+        consecutiveFailures = 0;
+        const payload = (await statusRes.json()) as { job?: DownloadJobEvent };
+        if (payload.job) {
+          setDownloadJob(payload.job);
+          if (payload.job.status === 'completed' || payload.job.status === 'failed') {
+            stopDownloadPolling();
+            clearActiveJobSession();
+            setIsDownloading(false);
+          }
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= 5) {
+          stopDownloadPolling();
+          setIsDownloading(false);
+        }
+      }
+    };
+
+    pollTimerRef.current = window.setInterval(() => {
+      void pollOnce();
+    }, 2000);
+  };
+
   // Sync HTML dir & lang attributes for RTL Arabic / LTR English
   useEffect(() => {
     document.documentElement.lang = lang;
@@ -118,6 +208,62 @@ export default function App() {
       });
   }, []);
 
+  // Recover active download job across page reloads via sessionStorage
+  useEffect(() => {
+    let parsed: PersistedJobSession | null = null;
+    try {
+      const raw = window.sessionStorage.getItem(SESSION_JOB_KEY);
+      if (raw) {
+        const obj = JSON.parse(raw) as Partial<PersistedJobSession>;
+        if (obj && typeof obj.jobId === 'string' && obj.appMeta?.packageId) {
+          parsed = obj as PersistedJobSession;
+        }
+      }
+    } catch {
+      parsed = null;
+    }
+
+    if (!parsed) return;
+
+    const restored = parsed;
+    setRawInput(restored.packageId);
+    if (restored.arch === 'arm64-v8a' || restored.arch === 'armeabi-v7a') {
+      setArch(restored.arch);
+    }
+    if (typeof restored.androidApi === 'number') {
+      setAndroidApi(restored.androidApi);
+    }
+    if (restored.format === 'apk' || restored.format === 'xapk') {
+      setFormat(restored.format);
+    }
+    setAppMeta(restored.appMeta);
+
+    fetch(`/api/download/status/${encodeURIComponent(restored.jobId)}`, { cache: 'no-store' })
+      .then(async (res) => {
+        if (!res.ok) {
+          clearActiveJobSession();
+          return;
+        }
+        const data = (await res.json()) as { job?: DownloadJobEvent };
+        if (!data.job) {
+          clearActiveJobSession();
+          return;
+        }
+        setDownloadJob(data.job);
+        if (data.job.status === 'completed' || data.job.status === 'failed') {
+          clearActiveJobSession();
+          setIsDownloading(false);
+        } else {
+          setIsDownloading(true);
+          startPollingForJob(restored.jobId);
+        }
+      })
+      .catch(() => {
+        // Keep appMeta displayed even if status check fails transiently
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     return () => {
       stopDownloadPolling();
@@ -140,6 +286,7 @@ export default function App() {
     searchAbortRef.current = controller;
 
     stopDownloadPolling();
+    clearActiveJobSession();
 
     setAppMeta(null);
     setLookupError(null);
@@ -212,6 +359,7 @@ export default function App() {
       searchAbortRef.current.abort();
     }
     stopDownloadPolling();
+    clearActiveJobSession();
     setSearchLoading(false);
     setSearchError(null);
     setSearchResults(null);
@@ -332,69 +480,23 @@ export default function App() {
 
       setDownloadJob(data.job);
       if (data.job.status === 'completed' || data.job.status === 'failed') {
+        clearActiveJobSession();
         setIsDownloading(false);
         return;
       }
 
-      const activeJobId = data.job.jobId;
-      let consecutiveFailures = 0;
+      saveActiveJobSession({
+        jobId: data.job.jobId,
+        packageId: appMeta.packageId,
+        arch,
+        androidApi,
+        format,
+        appMeta,
+      });
 
-      const pollOnce = async () => {
-        if (pollAbortRef.current) {
-          pollAbortRef.current.abort();
-        }
-        const controller = new AbortController();
-        pollAbortRef.current = controller;
-
-        try {
-          const statusRes = await fetch(
-            `/api/download/status/${encodeURIComponent(activeJobId)}`,
-            { signal: controller.signal, cache: 'no-store' },
-          );
-          if (!statusRes.ok) {
-            consecutiveFailures += 1;
-            if (statusRes.status === 404 || consecutiveFailures >= 5) {
-              stopDownloadPolling();
-              setIsDownloading(false);
-              setDownloadJob((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      status: 'failed',
-                      stageLabelAr: 'فشل',
-                      stageLabelEn: 'Failed',
-                      messageAr: 'انتهت صلاحية مهمة التحميل أو تعذّر متابعة الحالة.',
-                      messageEn: 'Download job expired or status polling failed.',
-                    }
-                  : null,
-              );
-            }
-            return;
-          }
-
-          consecutiveFailures = 0;
-          const payload = (await statusRes.json()) as { job?: DownloadJobEvent };
-          if (payload.job) {
-            setDownloadJob(payload.job);
-            if (payload.job.status === 'completed' || payload.job.status === 'failed') {
-              stopDownloadPolling();
-              setIsDownloading(false);
-            }
-          }
-        } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') return;
-          consecutiveFailures += 1;
-          if (consecutiveFailures >= 5) {
-            stopDownloadPolling();
-            setIsDownloading(false);
-          }
-        }
-      };
-
-      pollTimerRef.current = window.setInterval(() => {
-        void pollOnce();
-      }, 2000);
+      startPollingForJob(data.job.jobId);
     } catch {
+      clearActiveJobSession();
       setIsDownloading(false);
       setDownloadJob({
         jobId: 'net-err',
@@ -408,6 +510,59 @@ export default function App() {
         messageEn: 'Failed to reach download server.',
       });
     }
+  };
+
+  const handleCancelDownload = async () => {
+    const activeJobId = downloadJob?.jobId;
+    stopDownloadPolling();
+    clearActiveJobSession();
+    setIsDownloading(false);
+
+    if (!activeJobId || activeJobId === 'pending' || activeJobId === 'error' || activeJobId === 'net-err') {
+      setDownloadJob((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: 'failed',
+              percent: 0,
+              stageLabelAr: 'ملغى',
+              stageLabelEn: 'Cancelled',
+              errorCode: 'CANCELLED',
+              messageAr: 'تم إلغاء التحميل.',
+              messageEn: 'Download cancelled.',
+            }
+          : null,
+      );
+      return;
+    }
+
+    try {
+      const res = await fetch(`/api/download/cancel/${encodeURIComponent(activeJobId)}`, {
+        method: 'POST',
+      });
+      const payload = (await res.json().catch(() => ({}))) as { job?: DownloadJobEvent };
+      if (res.ok && payload.job) {
+        setDownloadJob(payload.job);
+        return;
+      }
+    } catch {
+      // fall through to local cancelled state
+    }
+
+    setDownloadJob((prev) =>
+      prev
+        ? {
+            ...prev,
+            status: 'failed',
+            percent: 0,
+            stageLabelAr: 'ملغى',
+            stageLabelEn: 'Cancelled',
+            errorCode: 'CANCELLED',
+            messageAr: 'تم إلغاء التحميل وتنظيف الملفات المؤقتة.',
+            messageEn: 'Download cancelled and temporary files removed.',
+          }
+        : null,
+    );
   };
 
   const scrollToSources = () => {
@@ -686,6 +841,7 @@ export default function App() {
                   downloadJob={downloadJob}
                   isDownloading={isDownloading}
                   onStartDownload={() => void handleStartDownload()}
+                  onCancelDownload={() => void handleCancelDownload()}
                   onOpenReport={(pkg) => setReportTargetPkg(pkg)}
                 />
               </div>
@@ -699,6 +855,7 @@ export default function App() {
                 (inputClass.kind === 'package' ? inputClass.packageId : '')
               }
               appTitle={appMeta?.title || ''}
+              appTitleEn={appMeta?.titleEn || ''}
             />
           </>
         )}

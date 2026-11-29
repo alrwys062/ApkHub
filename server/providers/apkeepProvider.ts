@@ -94,7 +94,14 @@ async function runApkeepAttempt(params: {
   outDir: string;
   childEnv: NodeJS.ProcessEnv;
   archOverride?: ArchType;
-}): Promise<{ ok: boolean; stdout?: string; error?: string; timedOut?: boolean; fileTooLarge?: boolean }> {
+}): Promise<{
+  ok: boolean;
+  stdout?: string;
+  error?: string;
+  timedOut?: boolean;
+  stallTimedOut?: boolean;
+  fileTooLarge?: boolean;
+}> {
   const { source, ctx, outDir, childEnv, archOverride } = params;
   const targetArch = archOverride || ctx.arch;
   fs.rmSync(outDir, { recursive: true, force: true });
@@ -225,6 +232,14 @@ export const apkeepProvider: ApkProvider = {
 
       if (!attempt.ok) {
         subErrors.push(`${source}: ${attempt.error}`);
+        if (attempt.stallTimedOut) {
+          ctx.onProgress(
+            0,
+            `توقّف المصدر (${source}) عن الإرسال لمدة 60 ثانية — جاري الانتقال للمصدر التالي...`,
+            `Source (${source}) stalled for 60s — switching to next source...`,
+            { downloadedBytes: 0, totalBytes: null, speedBytesPerSec: 0 },
+          );
+        }
         continue;
       }
 
@@ -411,8 +426,10 @@ export const apkeepProvider: ApkProvider = {
       return pendingXapkCandidate;
     }
 
+    const hadStall = subErrors.some((e) => /Stalled:/i.test(e));
     return {
       success: false,
+      stallTimedOut: hadStall,
       error: `apkeep failed [${sourcesToTry.join(' -> ')}]: ${subErrors.join(' ; ')}`,
     };
   },

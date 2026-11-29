@@ -24,6 +24,10 @@ import { resolveConfinedPath, resolveProxyUrlForCountry } from '../utils/validat
 
 const TMP_BASE_DIR = path.resolve(process.cwd(), 'server', 'tmp');
 
+const SLOW_SPEED_THRESHOLD_BYTES = 1024 * 1024; // 1 MB/s
+const SLOW_DURATION_MS = 30_000; // 30 seconds
+const LARGE_FILE_WARNING_BYTES = 150 * 1024 * 1024; // 150 MB
+
 export interface StartDownloadParams {
   packageId: string;
   appTitle: string;
@@ -32,6 +36,7 @@ export interface StartDownloadParams {
   country: string;
   deviceProfileId: string;
   preferredFormat: PackageFormat;
+  estimatedSizeBytes?: number | null;
 }
 
 interface JobRecord {
@@ -40,6 +45,8 @@ interface JobRecord {
 }
 
 const jobs = new Map<string, JobRecord>();
+const activeControllers = new Map<string, AbortController>();
+const cancelledJobs = new Set<string>();
 let activeJobId: string | null = null;
 const jobQueue: Array<{ jobId: string; params: StartDownloadParams }> = [];
 
@@ -150,8 +157,71 @@ export function startDownloadJob(params: StartDownloadParams): DownloadJobEvent 
   return initialEvent;
 }
 
+export function cancelDownloadJob(jobId: string): {
+  cancelled: boolean;
+  event?: DownloadJobEvent;
+} {
+  const record = jobs.get(jobId);
+  if (!record) {
+    return { cancelled: false };
+  }
+
+  cancelledJobs.add(jobId);
+
+  const queuedIdx = jobQueue.findIndex((item) => item.jobId === jobId);
+  if (queuedIdx !== -1) {
+    jobQueue.splice(queuedIdx, 1);
+    refreshQueuedPositions();
+  }
+
+  const controller = activeControllers.get(jobId);
+  if (controller && !controller.signal.aborted) {
+    controller.abort(new Error('Download cancelled by user'));
+  }
+  activeControllers.delete(jobId);
+
+  try {
+    const jobTmpDir = resolveConfinedPath(TMP_BASE_DIR, jobId);
+    if (fs.existsSync(jobTmpDir)) {
+      fs.rmSync(jobTmpDir, { recursive: true, force: true });
+    }
+  } catch {
+    // ignore temp cleanup failure
+  }
+
+  if (record.latestEvent.status !== 'completed' && record.latestEvent.status !== 'failed') {
+    emitJobEvent(jobId, {
+      ...record.latestEvent,
+      status: 'failed',
+      percent: 0,
+      speedBytesPerSec: 0,
+      stageLabelAr: 'ملغى',
+      stageLabelEn: 'Cancelled',
+      errorCode: 'CANCELLED',
+      messageAr: 'تم إلغاء التحميل وتنظيف الملفات المؤقتة.',
+      messageEn: 'Download cancelled and temporary files cleaned up.',
+    });
+  }
+
+  appendLog({
+    level: 'info',
+    source: 'download-pipeline',
+    packageId: record.latestEvent.packageId,
+    message: `Job ${jobId.slice(0, 8)} cancelled by user.`,
+  });
+
+  scheduleJobCleanup(jobId);
+  return { cancelled: true, event: jobs.get(jobId)?.latestEvent };
+}
+
 async function runPipeline(jobId: string, params: StartDownloadParams): Promise<void> {
+  if (cancelledJobs.has(jobId)) {
+    cancelledJobs.delete(jobId);
+    return;
+  }
+
   const store = getStore();
+  const startedAt = new Date().toISOString();
   let workDir = '';
 
   try {
@@ -164,6 +234,7 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
       percent: 0,
       downloadedBytes: 0,
       totalBytes: null,
+      startedAt,
       stageLabelAr: 'التحقق من الكاش',
       stageLabelEn: 'Checking cache',
       triedProviders: [],
@@ -226,6 +297,7 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
         percent: 100,
         downloadedBytes: cached.sizeBytes,
         totalBytes: cached.sizeBytes,
+        startedAt,
         stageLabelAr: 'جاهز',
         stageLabelEn: 'Ready',
         activeProvider: cached.providerUsed,
@@ -290,14 +362,31 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
     const triedProviders: string[] = [];
     const providerErrors: string[] = [];
     const maxLimitMb = Math.round(MAX_PACKAGE_BYTES / (1024 * 1024));
+    const estStoreBytes =
+      typeof params.estimatedSizeBytes === 'number' && params.estimatedSizeBytes > 0
+        ? params.estimatedSizeBytes
+        : null;
+
+    let slowSpeedSinceAt: number | null = null;
+    let slowDownloadWarning = Boolean(estStoreBytes && estStoreBytes > LARGE_FILE_WARNING_BYTES);
+    let slowReason: 'slow_speed' | 'large_file' | undefined = slowDownloadWarning
+      ? 'large_file'
+      : undefined;
+    let lastStalledNoticeAr: string | undefined;
+    let lastStalledNoticeEn: string | undefined;
 
     logStageMemory('fetching', 'start', params.packageId, jobId);
 
     for (const providerCfg of enabledProviders) {
+      if (cancelledJobs.has(jobId)) {
+        return;
+      }
+
       const provider = PROVIDERS_MAP[providerCfg.id];
       if (!provider) continue;
 
       triedProviders.push(provider.id);
+      slowSpeedSinceAt = null;
 
       const budgetMs =
         provider.id === 'apkeep' || provider.id === 'google-play'
@@ -325,7 +414,14 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
         status: 'fetching',
         percent: 0,
         downloadedBytes: 0,
-        totalBytes: null,
+        totalBytes: estStoreBytes,
+        isEstimatedTotal: Boolean(estStoreBytes),
+        speedBytesPerSec: 0,
+        startedAt,
+        slowDownloadWarning,
+        slowReason,
+        stalledProviderNoticeAr: lastStalledNoticeAr,
+        stalledProviderNoticeEn: lastStalledNoticeEn,
         stageLabelAr: 'جلب',
         stageLabelEn: 'Fetching',
         activeProvider: provider.id,
@@ -338,6 +434,7 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
       fs.mkdirSync(providerSubDir, { recursive: true });
 
       const controller = new AbortController();
+      activeControllers.set(jobId, controller);
       let timedOut = false;
       let timerId: ReturnType<typeof setTimeout> | undefined;
 
@@ -366,23 +463,63 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
             workDir: providerSubDir,
             proxyUrl,
             signal: controller.signal,
-            onProgress: (percent, messageAr, messageEn, metrics) => {
-              if (!timedOut) {
-                emitJobEvent(jobId, {
-                  jobId,
-                  packageId: params.packageId,
-                  status: 'fetching',
-                  percent,
-                  downloadedBytes: metrics?.downloadedBytes,
-                  totalBytes: metrics?.totalBytes ?? null,
-                  stageLabelAr: 'جلب',
-                  stageLabelEn: 'Fetching',
-                  activeProvider: provider.id,
-                  triedProviders: [...triedProviders],
-                  messageAr,
-                  messageEn,
-                });
+            onProgress: (_percent, messageAr, messageEn, metrics) => {
+              if (timedOut || cancelledJobs.has(jobId)) return;
+
+              const downloadedBytes = metrics?.downloadedBytes ?? 0;
+              const upstreamTotal =
+                metrics?.totalBytes && metrics.totalBytes > 0 ? metrics.totalBytes : null;
+              const resolvedTotal = upstreamTotal ?? estStoreBytes ?? null;
+              const isEstimatedTotal = !upstreamTotal && Boolean(estStoreBytes);
+              const speed = metrics?.speedBytesPerSec;
+
+              const computedPercent = upstreamTotal
+                ? Math.min(99, Math.max(0, Math.round((downloadedBytes / upstreamTotal) * 100)))
+                : estStoreBytes
+                  ? Math.min(99, Math.max(0, Math.round((downloadedBytes / estStoreBytes) * 100)))
+                  : 0;
+
+              const nowMs = Date.now();
+              if (
+                downloadedBytes > LARGE_FILE_WARNING_BYTES ||
+                (resolvedTotal !== null && resolvedTotal > LARGE_FILE_WARNING_BYTES)
+              ) {
+                slowDownloadWarning = true;
+                slowReason = 'large_file';
+              } else if (typeof speed === 'number' && downloadedBytes > 0) {
+                if (speed < SLOW_SPEED_THRESHOLD_BYTES) {
+                  if (slowSpeedSinceAt === null) {
+                    slowSpeedSinceAt = nowMs;
+                  } else if (nowMs - slowSpeedSinceAt >= SLOW_DURATION_MS) {
+                    slowDownloadWarning = true;
+                    slowReason = slowReason || 'slow_speed';
+                  }
+                } else {
+                  slowSpeedSinceAt = null;
+                }
               }
+
+              emitJobEvent(jobId, {
+                jobId,
+                packageId: params.packageId,
+                status: 'fetching',
+                percent: computedPercent,
+                downloadedBytes,
+                totalBytes: resolvedTotal,
+                isEstimatedTotal,
+                speedBytesPerSec: speed,
+                startedAt,
+                slowDownloadWarning,
+                slowReason,
+                stalledProviderNoticeAr: lastStalledNoticeAr,
+                stalledProviderNoticeEn: lastStalledNoticeEn,
+                stageLabelAr: 'جلب',
+                stageLabelEn: 'Fetching',
+                activeProvider: provider.id,
+                triedProviders: [...triedProviders],
+                messageAr,
+                messageEn,
+              });
             },
           }),
           timeoutPromise,
@@ -402,6 +539,11 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
         }
       } finally {
         if (timerId) clearTimeout(timerId);
+        activeControllers.delete(jobId);
+      }
+
+      if (cancelledJobs.has(jobId)) {
+        return;
       }
 
       if ('fileTooLarge' in result && result.fileTooLarge) {
@@ -473,6 +615,9 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
           percent: 100,
           downloadedBytes: fileStat.size,
           totalBytes: fileStat.size,
+          startedAt,
+          slowDownloadWarning,
+          slowReason,
           stageLabelAr: 'تحليل',
           stageLabelEn: 'Analyzing',
           activeProvider: provider.id,
@@ -590,6 +735,7 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
           percent: 100,
           downloadedBytes: cachedEntry.sizeBytes,
           totalBytes: cachedEntry.sizeBytes,
+          startedAt,
           stageLabelAr: 'جاهز',
           stageLabelEn: 'Ready',
           activeProvider: provider.id,
@@ -625,12 +771,23 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
       }
 
       const rawErr = summarizeSingleLineError(result.error || 'Unknown provider failure');
-      const categoryTag = timedOut ? `[TIMEOUT ${Math.round(budgetMs / 1000)}s]` : '[FAILED]';
+      const isStalled =
+        ('stallTimedOut' in result && Boolean(result.stallTimedOut)) || /Stalled:/i.test(rawErr);
+      if (isStalled) {
+        lastStalledNoticeAr = `توقّف المصدر (${provider.name}) لمدة 60 ثانية — تم اعتباره فاشلاً والانتقال للمصدر التالي.`;
+        lastStalledNoticeEn = `Source (${provider.name}) stalled for 60 seconds — marked failed and switching to next source.`;
+      }
+
+      const categoryTag = isStalled
+        ? '[STALL 60s]'
+        : timedOut
+          ? `[TIMEOUT ${Math.round(budgetMs / 1000)}s]`
+          : '[FAILED]';
       const formattedReason = `${categoryTag} ${provider.name}: ${rawErr}`;
       providerErrors.push(formattedReason);
 
       appendLog({
-        level: timedOut ? 'error' : 'warn',
+        level: timedOut || isStalled ? 'error' : 'warn',
         source: `provider:${provider.id}`,
         packageId: params.packageId,
         message: formattedReason,
@@ -638,6 +795,10 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
     }
 
     logStageMemory('fetching', 'end', params.packageId, jobId);
+
+    if (cancelledJobs.has(jobId)) {
+      return;
+    }
 
     // All enabled providers failed
     const summaryError = providerErrors.join(' | ');
@@ -653,6 +814,9 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
       packageId: params.packageId,
       status: 'failed',
       percent: 0,
+      startedAt,
+      stalledProviderNoticeAr: lastStalledNoticeAr,
+      stalledProviderNoticeEn: lastStalledNoticeEn,
       stageLabelAr: 'فشل',
       stageLabelEn: 'Failed',
       triedProviders,
@@ -661,6 +825,9 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
       errorCode: 'PROVIDERS_EXHAUSTED',
     });
   } catch (err) {
+    if (cancelledJobs.has(jobId)) {
+      return;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     appendLog({
       level: 'error',
@@ -673,6 +840,7 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
       packageId: params.packageId,
       status: 'failed',
       percent: 0,
+      startedAt,
       stageLabelAr: 'فشل',
       stageLabelEn: 'Failed',
       triedProviders: [],
@@ -682,6 +850,8 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
       errorDetails: msg,
     });
   } finally {
+    activeControllers.delete(jobId);
+    cancelledJobs.delete(jobId);
     if (workDir && fs.existsSync(workDir)) {
       try {
         fs.rmSync(workDir, { recursive: true, force: true });

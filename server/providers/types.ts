@@ -3,6 +3,7 @@ import type { ArchType, PackageFormat } from '../../shared/types.ts';
 export interface ProgressByteMetrics {
   downloadedBytes?: number;
   totalBytes?: number | null;
+  speedBytesPerSec?: number;
 }
 
 export interface ProviderDownloadContext {
@@ -37,6 +38,7 @@ export interface ProviderDownloadResult {
   includesObb?: boolean;
   splitCount?: number;
   fileTooLarge?: boolean;
+  stallTimedOut?: boolean;
   error?: string;
 }
 

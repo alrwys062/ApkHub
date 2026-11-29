@@ -8,6 +8,7 @@ import { finalizeDownloadedArtifacts } from '../utils/bundler.ts';
 import {
   FileTooLargeError,
   MAX_PACKAGE_BYTES,
+  StreamStalledError,
   streamWebBodyToFileWithSha256,
 } from '../utils/streaming.ts';
 
@@ -72,7 +73,7 @@ export const gplayapiProvider: ApkProvider = {
       0,
       'جاري طلب جلسة مجهولة من خادم Aurora (gplayapi)...',
       'Requesting anonymous session via Aurora Dispenser (gplayapi)...',
-      { downloadedBytes: 0, totalBytes: null },
+      { downloadedBytes: 0, totalBytes: null, speedBytesPerSec: 0 },
     );
 
     const auth = await fetchAuroraDispenserToken(profile.userAgent, ctx.proxyUrl, ctx.signal);
@@ -89,7 +90,7 @@ export const gplayapiProvider: ApkProvider = {
       0,
       'جاري الاستعلام عن بيانات الحزمة من واجهة gplayapi...',
       'Querying Finsky delivery endpoints via gplayapi...',
-      { downloadedBytes: 0, totalBytes: null },
+      { downloadedBytes: 0, totalBytes: null, speedBytesPerSec: 0 },
     );
 
     try {
@@ -132,7 +133,7 @@ export const gplayapiProvider: ApkProvider = {
       for (const dlUrl of downloadUrls.slice(0, 5)) {
         const fileRes = await undiciFetch(dlUrl, {
           dispatcher,
-          signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(25_000)]),
+          signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(8 * 60_000)]),
         });
         if (!fileRes.ok) continue;
 
@@ -149,7 +150,7 @@ export const gplayapiProvider: ApkProvider = {
           destPath,
           maxBytes: remainingCap,
           signal: ctx.signal,
-          onProgress: (downloadedBytes, totalBytes) => {
+          onProgress: (downloadedBytes, totalBytes, speedBytesPerSec) => {
             const totalCurrent = accumulatedBytes + downloadedBytes;
             const pct =
               totalBytes && totalBytes > 0
@@ -164,7 +165,7 @@ export const gplayapiProvider: ApkProvider = {
               pct,
               `جلب عبر gplayapi (${mbStr}${totalStr})...`,
               `Fetching via gplayapi (${mbStr}${totalStr})...`,
-              { downloadedBytes: totalCurrent, totalBytes },
+              { downloadedBytes: totalCurrent, totalBytes, speedBytesPerSec },
             );
           },
         });
@@ -196,6 +197,13 @@ export const gplayapiProvider: ApkProvider = {
         return {
           success: false,
           fileTooLarge: true,
+          error: err.message,
+        };
+      }
+      if (err instanceof StreamStalledError) {
+        return {
+          success: false,
+          stallTimedOut: true,
           error: err.message,
         };
       }

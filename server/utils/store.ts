@@ -3,6 +3,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import type {
   BlockedPackageEntry,
+  BrokenSourceReportEntry,
+  BrokenSourceSummary,
   DownloadLogEntry,
   ErrorLogEntry,
   ProviderConfig,
@@ -39,6 +41,7 @@ export interface StoreSchema {
   errorLogs: ErrorLogEntry[];
   downloadLogs: DownloadLogEntry[];
   reports: ReportEntry[];
+  brokenSourceReports: BrokenSourceReportEntry[];
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'server', 'data');
@@ -126,6 +129,7 @@ function createDefaultStore(): StoreSchema {
     errorLogs: [],
     downloadLogs: [],
     reports: [],
+    brokenSourceReports: [],
   };
 }
 
@@ -192,6 +196,9 @@ function loadStoreFromDisk(): StoreSchema {
       errorLogs: Array.isArray(parsed.errorLogs) ? parsed.errorLogs : [],
       downloadLogs: Array.isArray(parsed.downloadLogs) ? parsed.downloadLogs : [],
       reports: Array.isArray(parsed.reports) ? parsed.reports : [],
+      brokenSourceReports: Array.isArray(parsed.brokenSourceReports)
+        ? parsed.brokenSourceReports
+        : [],
     };
 
     if (!parsed.jwtSigningSecret) {
@@ -240,6 +247,77 @@ export function appendDownloadLog(entry: Omit<DownloadLogEntry, 'id' | 'timestam
   storeState.downloadLogs.unshift(full);
   if (storeState.downloadLogs.length > 300) {
     storeState.downloadLogs = storeState.downloadLogs.slice(0, 300);
+  }
+  saveStore();
+}
+
+export function appendBrokenSourceReport(
+  entry: Omit<BrokenSourceReportEntry, 'id' | 'timestamp'>,
+): BrokenSourceReportEntry {
+  const full: BrokenSourceReportEntry = {
+    id: crypto.randomUUID(),
+    timestamp: new Date().toISOString(),
+    ...entry,
+  };
+  storeState.brokenSourceReports.unshift(full);
+  if (storeState.brokenSourceReports.length > 500) {
+    storeState.brokenSourceReports = storeState.brokenSourceReports.slice(0, 500);
+  }
+  saveStore();
+  return full;
+}
+
+export function getBrokenSourceSummary(): BrokenSourceSummary[] {
+  const map = new Map<
+    string,
+    {
+      sourceId: string;
+      sourceName: string;
+      count: number;
+      lastReportedAt: string;
+      packages: string[];
+    }
+  >();
+
+  for (const item of storeState.brokenSourceReports) {
+    const existing = map.get(item.sourceId);
+    if (!existing) {
+      map.set(item.sourceId, {
+        sourceId: item.sourceId,
+        sourceName: item.sourceName,
+        count: 1,
+        lastReportedAt: item.timestamp,
+        packages: [item.packageId],
+      });
+    } else {
+      existing.count += 1;
+      if (new Date(item.timestamp).getTime() > new Date(existing.lastReportedAt).getTime()) {
+        existing.lastReportedAt = item.timestamp;
+      }
+      if (!existing.packages.includes(item.packageId) && existing.packages.length < 5) {
+        existing.packages.push(item.packageId);
+      }
+    }
+  }
+
+  return Array.from(map.values())
+    .sort((a, b) => b.count - a.count)
+    .map((x) => ({
+      sourceId: x.sourceId,
+      sourceName: x.sourceName,
+      count: x.count,
+      lastReportedAt: x.lastReportedAt,
+      recentPackages: x.packages,
+    }));
+}
+
+export function clearBrokenSourceReports(sourceId?: string): void {
+  if (sourceId) {
+    storeState.brokenSourceReports = storeState.brokenSourceReports.filter(
+      (r) => r.sourceId !== sourceId,
+    );
+  } else {
+    storeState.brokenSourceReports = [];
   }
   saveStore();
 }

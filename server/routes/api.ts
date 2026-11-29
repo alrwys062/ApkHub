@@ -3,10 +3,17 @@ import fs from 'node:fs';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { fetch as undiciFetch } from 'undici';
-import { ALTERNATIVE_SOURCES, buildAlternativeSourceUrl } from '../../shared/alternativeSources.ts';
+import {
+  ALTERNATIVE_SOURCES,
+  buildAlternativeSourceCandidates,
+  buildAlternativeSourceUrl,
+} from '../../shared/alternativeSources.ts';
 import { ANDROID_VERSIONS, DEVICE_PROFILES, SUPPORTED_COUNTRIES } from '../../shared/deviceProfiles.ts';
 import {
+  appendBrokenSourceReport,
   appendLog,
+  clearBrokenSourceReports,
+  getBrokenSourceSummary,
   getStore,
   hashPassword,
   isAdminConfigured,
@@ -22,7 +29,7 @@ import { getProvidersAvailability } from '../providers/registry.ts';
 import { hasGooglePlayCredentials } from '../providers/googlePlayApkeepProvider.ts';
 import { AppNotFoundError, lookupAppMetadata, PaidAppError } from '../services/playMetadata.ts';
 import { searchPlayApps } from '../services/playSearch.ts';
-import { getJobRecord, startDownloadJob } from '../services/downloadManager.ts';
+import { cancelDownloadJob, getJobRecord, startDownloadJob } from '../services/downloadManager.ts';
 import {
   createRateLimiter,
   extractAndValidatePackageId,
@@ -38,7 +45,7 @@ import {
 
 interface SourceVerifyCacheRecord {
   expiresAt: number;
-  results: Array<{ id: string; url: string; ok: boolean; status: number }>;
+  results: Array<{ id: string; url: string; ok: boolean; status: number; disabled?: boolean }>;
 }
 
 const sourceVerifyCache = new Map<string, SourceVerifyCacheRecord>();
@@ -173,7 +180,11 @@ export function createApiRouter(): express.Router {
     const safeTitleCheck = rawTitle ? sanitizeSearchQuery(rawTitle) : { valid: false, query: '' };
     const safeTitle = safeTitleCheck.valid ? safeTitleCheck.query : '';
 
-    const cacheKey = `${safePackageId.toLowerCase()}::${safeTitle.toLowerCase()}`;
+    const rawEnTitle = typeof req.query.en === 'string' ? req.query.en.trim() : '';
+    const safeEnCheck = rawEnTitle ? sanitizeSearchQuery(rawEnTitle) : { valid: false, query: '' };
+    const safeEnTitle = safeEnCheck.valid ? safeEnCheck.query : '';
+
+    const cacheKey = `${safePackageId.toLowerCase()}::${safeTitle.toLowerCase()}::${safeEnTitle.toLowerCase()}`;
     const now = Date.now();
     const cached = sourceVerifyCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
@@ -184,13 +195,42 @@ export function createApiRouter(): express.Router {
 
     const checks = await Promise.all(
       ALTERNATIVE_SOURCES.map(async (source) => {
-        const url = buildAlternativeSourceUrl(source, safePackageId, safeTitle);
-        const probe = await verifySingleAlternativeUrl(url);
+        if (source.disabled) {
+          return {
+            id: source.id,
+            url: '',
+            ok: false,
+            status: 0,
+            disabled: true,
+          };
+        }
+
+        const candidates = buildAlternativeSourceCandidates(
+          source,
+          safePackageId,
+          safeTitle,
+          safeEnTitle,
+        );
+        const fallbackUrl =
+          candidates[0] || buildAlternativeSourceUrl(source, safePackageId, safeTitle, safeEnTitle);
+
+        let chosenUrl = fallbackUrl;
+        let finalProbe: { ok: boolean; status: number } = { ok: false, status: 0 };
+
+        for (const candidateUrl of candidates) {
+          const probe = await verifySingleAlternativeUrl(candidateUrl);
+          finalProbe = probe;
+          if (probe.ok) {
+            chosenUrl = candidateUrl;
+            break;
+          }
+        }
+
         return {
           id: source.id,
-          url,
-          ok: probe.ok,
-          status: probe.status,
+          url: chosenUrl,
+          ok: finalProbe.ok,
+          status: finalProbe.status,
         };
       }),
     );
@@ -206,6 +246,60 @@ export function createApiRouter(): express.Router {
 
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.json({ verifiedSources: checks, fromCache: false });
+  });
+
+  router.post('/sources/broken-report', reportLimiter, (req, res) => {
+    const { sourceId, packageId, url } = req.body as {
+      sourceId?: unknown;
+      packageId?: unknown;
+      url?: unknown;
+    };
+
+    const cleanSourceId = typeof sourceId === 'string' ? sourceId.trim().toLowerCase() : '';
+    const matchedSource = ALTERNATIVE_SOURCES.find((s) => s.id === cleanSourceId);
+    if (!matchedSource) {
+      res.status(400).json({ error: 'Unknown alternative source ID.' });
+      return;
+    }
+
+    const pkgCheck = extractAndValidatePackageId(packageId);
+    if (!pkgCheck.valid) {
+      res.status(400).json({ error: pkgCheck.error });
+      return;
+    }
+
+    const rawUrl = typeof url === 'string' ? url.trim().slice(0, 500) : '';
+    let safeUrl = '';
+    if (rawUrl) {
+      try {
+        const parsedUrl = new URL(rawUrl);
+        if (parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:') {
+          safeUrl = parsedUrl.toString();
+        } else {
+          res.status(400).json({ error: 'Invalid URL protocol.' });
+          return;
+        }
+      } catch {
+        res.status(400).json({ error: 'Invalid URL format.' });
+        return;
+      }
+    }
+
+    const entry = appendBrokenSourceReport({
+      sourceId: matchedSource.id,
+      sourceName: matchedSource.name,
+      packageId: pkgCheck.packageId,
+      url: safeUrl,
+    });
+
+    appendLog({
+      level: 'warn',
+      source: 'broken-source-report',
+      packageId: pkgCheck.packageId,
+      message: `Broken alternative link reported on ${matchedSource.name} (${matchedSource.id}): ${safeUrl || 'disabled/empty'}`,
+    });
+
+    res.status(201).json({ ok: true, id: entry.id });
   });
 
   router.get('/search', lookupLimiter, async (req, res) => {
@@ -381,6 +475,7 @@ export function createApiRouter(): express.Router {
 
     // Mandatory server-side Free-Only check before triggering download
     let appTitle = parsed.packageId;
+    let estimatedSizeBytes: number | null = null;
     try {
       const meta = await lookupAppMetadata({
         packageId: parsed.packageId,
@@ -388,6 +483,10 @@ export function createApiRouter(): express.Router {
         lang: safeLang,
       });
       appTitle = meta.title;
+      estimatedSizeBytes =
+        typeof meta.estimatedSizeBytes === 'number' && meta.estimatedSizeBytes > 0
+          ? meta.estimatedSizeBytes
+          : null;
       if (!meta.isFree) {
         store.stats.paidRejected += 1;
         saveStore();
@@ -427,9 +526,25 @@ export function createApiRouter(): express.Router {
       country: safeCountry,
       deviceProfileId: safeDevice,
       preferredFormat: safeFormat,
+      estimatedSizeBytes,
     });
 
     res.json({ job });
+  });
+
+  router.post('/download/cancel/:jobId', (req, res) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!/^[a-zA-Z0-9-]{8,64}$/.test(jobId)) {
+      res.status(400).json({ error: 'Invalid job identifier.' });
+      return;
+    }
+    const result = cancelDownloadJob(jobId);
+    if (!result.cancelled) {
+      res.status(404).json({ error: 'Download job not found or already expired.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, job: result.event });
   });
 
   router.get('/download/status/:jobId', (req, res) => {
@@ -665,6 +780,8 @@ export function createApiRouter(): express.Router {
       errorLogs: store.errorLogs,
       downloadLogs: store.downloadLogs,
       reports: store.reports,
+      brokenSourceReports: store.brokenSourceReports,
+      brokenSourceSummary: getBrokenSourceSummary(),
       cacheEntries: cacheInfo.entries,
       cacheSettings: store.cacheSettings,
       proxies: {
@@ -820,6 +937,17 @@ export function createApiRouter(): express.Router {
       saveStore();
     }
     res.json({ report });
+  });
+
+  router.delete('/admin/broken-sources', requireAdmin, (_req, res) => {
+    clearBrokenSourceReports();
+    res.json({ ok: true });
+  });
+
+  router.delete('/admin/broken-sources/:sourceId', requireAdmin, (req, res) => {
+    const sourceId = String(req.params.sourceId || '').trim().toLowerCase();
+    clearBrokenSourceReports(sourceId);
+    res.json({ ok: true });
   });
 
   return router;

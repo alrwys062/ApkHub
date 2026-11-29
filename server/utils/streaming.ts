@@ -20,23 +20,36 @@ export class FileTooLargeError extends Error {
   }
 }
 
+export class StreamStalledError extends Error {
+  constructor(seconds: number) {
+    super(`Stalled: downloaded file size did not increase for ${seconds}s`);
+    this.name = 'StreamStalledError';
+  }
+}
+
 /**
  * Streams a fetch Response body directly to `destPath` while computing SHA256 on the fly
- * and enforcing `maxBytes` without buffering the file in RAM.
+ * and enforcing `maxBytes` + 60s stall timeout without buffering the file in RAM.
  */
 export async function streamWebBodyToFileWithSha256(params: {
   body: WebReadableStream<Uint8Array> | null;
   contentLengthHeader?: string | null;
   destPath: string;
   maxBytes?: number;
+  stallTimeoutMs?: number;
   signal?: AbortSignal;
-  onProgress?: (downloadedBytes: number, totalBytes: number | null) => void;
+  onProgress?: (
+    downloadedBytes: number,
+    totalBytes: number | null,
+    speedBytesPerSec: number,
+  ) => void;
 }): Promise<{ sizeBytes: number; sha256: string }> {
   const {
     body,
     contentLengthHeader,
     destPath,
     maxBytes = MAX_PACKAGE_BYTES,
+    stallTimeoutMs = 60_000,
     signal,
     onProgress,
   } = params;
@@ -55,22 +68,45 @@ export async function streamWebBodyToFileWithSha256(params: {
   const hash = crypto.createHash('sha256');
   let downloadedBytes = 0;
   let lastProgressAt = 0;
+  let lastSampleAt = Date.now();
+  let lastSampleBytes = 0;
+  let currentSpeed = 0;
+  let lastGrowthAt = Date.now();
+
+  const stallController = new AbortController();
+  const combinedSignal = signal
+    ? AbortSignal.any([signal, stallController.signal])
+    : stallController.signal;
+
+  const stallTimer = setInterval(() => {
+    if (Date.now() - lastGrowthAt >= stallTimeoutMs) {
+      stallController.abort(new StreamStalledError(Math.round(stallTimeoutMs / 1000)));
+    }
+  }, 1000);
 
   const meterAndHash = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       downloadedBytes += chunk.length;
+      if (chunk.length > 0) {
+        lastGrowthAt = Date.now();
+      }
       if (downloadedBytes > maxBytes) {
         callback(new FileTooLargeError(downloadedBytes, maxBytes));
         return;
       }
       hash.update(chunk);
 
-      if (onProgress) {
-        const now = Date.now();
-        if (now - lastProgressAt >= 300) {
-          lastProgressAt = now;
-          onProgress(downloadedBytes, totalBytes);
-        }
+      const now = Date.now();
+      const dtSec = (now - lastSampleAt) / 1000;
+      if (dtSec >= 1) {
+        currentSpeed = Math.max(0, Math.round((downloadedBytes - lastSampleBytes) / dtSec));
+        lastSampleAt = now;
+        lastSampleBytes = downloadedBytes;
+      }
+
+      if (onProgress && now - lastProgressAt >= 400) {
+        lastProgressAt = now;
+        onProgress(downloadedBytes, totalBytes, currentSpeed);
       }
 
       callback(null, chunk);
@@ -81,9 +117,9 @@ export async function streamWebBodyToFileWithSha256(params: {
   const writer = fs.createWriteStream(destPath);
 
   try {
-    await pipeline(readable, meterAndHash, writer, { signal });
+    await pipeline(readable, meterAndHash, writer, { signal: combinedSignal });
     if (onProgress) {
-      onProgress(downloadedBytes, totalBytes);
+      onProgress(downloadedBytes, totalBytes, currentSpeed);
     }
     return {
       sizeBytes: downloadedBytes,
@@ -95,7 +131,12 @@ export async function streamWebBodyToFileWithSha256(params: {
     } catch {
       // ignore partial cleanup failure
     }
+    if (stallController.signal.aborted && stallController.signal.reason instanceof StreamStalledError) {
+      throw stallController.signal.reason;
+    }
     throw err;
+  } finally {
+    clearInterval(stallTimer);
   }
 }
 

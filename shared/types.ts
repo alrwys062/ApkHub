@@ -27,10 +27,12 @@ export interface FileAnalysisMetadata {
 export interface AppMetadata {
   packageId: string;
   title: string;
+  titleEn?: string;
   developer: string;
   version: string;
   versionCode?: string;
   size: string;
+  estimatedSizeBytes?: number | null;
   updatedOn: string;
   androidRequired: string;
   installs: string;
@@ -84,6 +86,13 @@ export interface DownloadJobEvent {
   percent: number;
   downloadedBytes?: number;
   totalBytes?: number | null;
+  isEstimatedTotal?: boolean;
+  speedBytesPerSec?: number;
+  startedAt?: string;
+  slowDownloadWarning?: boolean;
+  slowReason?: 'slow_speed' | 'large_file';
+  stalledProviderNoticeAr?: string;
+  stalledProviderNoticeEn?: string;
   stageLabelAr?: string;
   stageLabelEn?: string;
   queuePosition?: number;
@@ -182,6 +191,23 @@ export interface CacheEntry {
   expiresAt: string;
 }
 
+export interface BrokenSourceReportEntry {
+  id: string;
+  timestamp: string;
+  sourceId: string;
+  sourceName: string;
+  packageId: string;
+  url: string;
+}
+
+export interface BrokenSourceSummary {
+  sourceId: string;
+  sourceName: string;
+  count: number;
+  lastReportedAt: string;
+  recentPackages: string[];
+}
+
 export interface AdminDashboardData {
   stats: {
     totalLookups: number;
@@ -197,6 +223,8 @@ export interface AdminDashboardData {
   errorLogs: ErrorLogEntry[];
   downloadLogs: DownloadLogEntry[];
   reports: ReportEntry[];
+  brokenSourceReports?: BrokenSourceReportEntry[];
+  brokenSourceSummary?: BrokenSourceSummary[];
   cacheEntries: CacheEntry[];
   cacheSettings: {
     ttlHours: number;

@@ -150,6 +150,7 @@ export async function runCommandWithActivityTimeout(params: {
     let lastGrowthAt = startedAt;
     let expectedTotalBytes: number | null = null;
     let reportedPercent: number | null = null;
+    const byteSamples: Array<{ t: number; bytes: number }> = [{ t: startedAt, bytes: lastBytes }];
 
     const finish = (res: ActivitySpawnResult) => {
       if (settled) return;
@@ -254,6 +255,15 @@ export async function runCommandWithActivityTimeout(params: {
         lastGrowthAt = now;
       }
 
+      byteSamples.push({ t: now, bytes: currentBytes });
+      while (byteSamples.length > 2 && now - byteSamples[0].t > 4000) {
+        byteSamples.shift();
+      }
+      const oldest = byteSamples[0];
+      const dtSec = (now - oldest.t) / 1000;
+      const speedBytesPerSec =
+        dtSec >= 0.5 ? Math.max(0, Math.round((currentBytes - oldest.bytes) / dtSec)) : 0;
+
       if (onProgress) {
         const pct = computeBytesProgressPercent({
           downloadedBytes: currentBytes,
@@ -272,6 +282,7 @@ export async function runCommandWithActivityTimeout(params: {
           {
             downloadedBytes: currentBytes,
             totalBytes: expectedTotalBytes,
+            speedBytesPerSec,
           },
         );
       }

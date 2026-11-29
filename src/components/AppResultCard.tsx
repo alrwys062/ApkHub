@@ -57,6 +57,7 @@ interface AppResultCardProps {
   downloadJob: DownloadJobEvent | null;
   isDownloading: boolean;
   onStartDownload: () => void;
+  onCancelDownload?: () => void;
   onOpenReport: (packageId: string) => void;
 }
 
@@ -81,6 +82,7 @@ export function AppResultCard({
   downloadJob,
   isDownloading,
   onStartDownload,
+  onCancelDownload,
   onOpenReport,
 }: AppResultCardProps) {
   const t = TRANSLATIONS[lang];
@@ -90,11 +92,36 @@ export function AppResultCard({
   const [zoomedShot, setZoomedShot] = useState<string | null>(null);
   const [searchFilter, setSearchFilter] = useState<'all' | 'app' | 'game'>('all');
   const [visibleSearchCount, setVisibleSearchCount] = useState(10);
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   useEffect(() => {
     setSearchFilter('all');
     setVisibleSearchCount(10);
   }, [searchQuery, searchResults]);
+
+  const isJobActive = Boolean(
+    isDownloading ||
+      (downloadJob && downloadJob.status !== 'completed' && downloadJob.status !== 'failed'),
+  );
+
+  useEffect(() => {
+    if (!isJobActive) return;
+    setNowTick(Date.now());
+    const id = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isJobActive]);
+
+  const formatElapsed = (startedAt?: string): string => {
+    if (!startedAt) return '00:00';
+    const startMs = Date.parse(startedAt);
+    if (!Number.isFinite(startMs)) return '00:00';
+    const totalSec = Math.max(0, Math.floor((nowTick - startMs) / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  };
 
   const copyToClipboard = async (value: string, onSuccess: () => void) => {
     try {
@@ -786,18 +813,46 @@ export function AppResultCard({
               <div className="flex items-center gap-2.5 text-sm font-bold text-amber-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
                 <span>
-                  {downloadJob.errorCode === 'FILE_TOO_LARGE'
+                  {downloadJob.errorCode === 'FILE_TOO_LARGE' || downloadJob.errorCode === 'CANCELLED'
                     ? lang === 'ar'
                       ? downloadJob.messageAr
                       : downloadJob.messageEn
                     : t.directFailedTitle}
                 </span>
               </div>
+              {(downloadJob.stalledProviderNoticeAr || downloadJob.stalledProviderNoticeEn) && (
+                <p className="mt-2 text-xs text-amber-300/90">
+                  {lang === 'ar'
+                    ? downloadJob.stalledProviderNoticeAr
+                    : downloadJob.stalledProviderNoticeEn}
+                </p>
+              )}
               <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                 {TOP_FALLBACK_SOURCE_IDS.map((id) => {
                   const src = ALTERNATIVE_SOURCES.find((s) => s.id === id);
                   if (!src) return null;
-                  const href = buildAlternativeSourceUrl(src, app.packageId, app.title);
+                  if (src.disabled) {
+                    return (
+                      <div
+                        key={src.id}
+                        aria-disabled="true"
+                        className="flex cursor-not-allowed items-center justify-center gap-1.5 rounded-xl border border-slate-700/60 bg-slate-900/60 px-3 py-2 text-xs font-semibold text-slate-400 opacity-75"
+                      >
+                        <span translate="no" className="notranslate">
+                          {src.name}
+                        </span>
+                        <span className="text-[10px]">
+                          ({lang === 'ar' ? 'معطّل' : 'Disabled'})
+                        </span>
+                      </div>
+                    );
+                  }
+                  const href = buildAlternativeSourceUrl(
+                    src,
+                    app.packageId,
+                    app.title,
+                    app.titleEn,
+                  );
                   return (
                     <a
                       key={src.id}
@@ -814,66 +869,174 @@ export function AppResultCard({
                 })}
               </div>
             </div>
-          ) : (
-            <div className="mt-5 rounded-2xl border border-violet-400/20 bg-[#0d0923]/85 p-4">
-              <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-bold">
-                <span className="text-violet-300">
-                  {lang === 'ar' ? 'المرحلة: ' : 'Stage: '}
-                  {lang === 'ar'
-                    ? downloadJob.stageLabelAr ||
-                      (downloadJob.status === 'queued'
-                        ? 'في الانتظار'
-                        : downloadJob.status === 'checking-cache'
-                          ? 'التحقق من الكاش'
-                          : downloadJob.status === 'fetching'
-                            ? 'جلب'
-                            : downloadJob.status === 'hashing' || downloadJob.status === 'bundling'
-                              ? 'تحليل'
-                              : 'جاهز')
-                    : downloadJob.stageLabelEn || downloadJob.status}
-                </span>
-                {typeof downloadJob.downloadedBytes === 'number' && downloadJob.downloadedBytes > 0 && (
-                  <span translate="no" className="notranslate font-mono text-slate-300 tabular-nums" dir="ltr">
-                    {(downloadJob.downloadedBytes / (1024 * 1024)).toFixed(2)} MB
-                    {downloadJob.totalBytes && downloadJob.totalBytes > 0
-                      ? ` / ${(downloadJob.totalBytes / (1024 * 1024)).toFixed(2)} MB`
-                      : ''}
-                  </span>
+          ) : (() => {
+            const hasKnownTotal = Boolean(downloadJob.totalBytes && downloadJob.totalBytes > 0);
+            const isIndeterminate = !hasKnownTotal && downloadJob.status !== 'completed';
+            const downloadedMb = ((downloadJob.downloadedBytes ?? 0) / (1024 * 1024)).toFixed(2);
+            const totalMb = hasKnownTotal
+              ? (downloadJob.totalBytes! / (1024 * 1024)).toFixed(2)
+              : null;
+            const speedMb =
+              typeof downloadJob.speedBytesPerSec === 'number' && downloadJob.speedBytesPerSec > 0
+                ? (downloadJob.speedBytesPerSec / (1024 * 1024)).toFixed(2)
+                : '0.00';
+            const elapsedStr = formatElapsed(downloadJob.startedAt);
+
+            return (
+              <div className="mt-5 space-y-3">
+                <div className="rounded-2xl border border-violet-400/20 bg-[#0d0923]/85 p-4">
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold">
+                    <span className="text-violet-300">
+                      {lang === 'ar' ? 'المرحلة: ' : 'Stage: '}
+                      {lang === 'ar'
+                        ? downloadJob.stageLabelAr ||
+                          (downloadJob.status === 'queued'
+                            ? 'في الانتظار'
+                            : downloadJob.status === 'checking-cache'
+                              ? 'التحقق من الكاش'
+                              : downloadJob.status === 'fetching'
+                                ? 'جلب'
+                                : downloadJob.status === 'hashing' || downloadJob.status === 'bundling'
+                                  ? 'تحليل'
+                                  : 'جاهز')
+                        : downloadJob.stageLabelEn || downloadJob.status}
+                    </span>
+
+                    <div className="flex items-center gap-2">
+                      {onCancelDownload && downloadJob.status !== 'completed' && (
+                        <button
+                          type="button"
+                          onClick={onCancelDownload}
+                          className="rounded-lg border border-rose-400/35 bg-rose-500/10 px-2.5 py-0.5 text-[11px] font-bold text-rose-200 transition-colors hover:bg-rose-500/25"
+                        >
+                          {lang === 'ar' ? 'إلغاء' : 'Cancel'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                    <span className="text-slate-200">
+                      {lang === 'ar' ? downloadJob.messageAr : downloadJob.messageEn}
+                    </span>
+                    <span className="shrink-0 font-mono text-blue-300 tabular-nums">
+                      {hasKnownTotal || downloadJob.status === 'completed'
+                        ? `${downloadJob.isEstimatedTotal ? '~' : ''}${downloadJob.percent}%`
+                        : '—'}
+                    </span>
+                  </div>
+
+                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                    {isIndeterminate ? (
+                      <div className="apk-progress-indeterminate h-full rounded-full bg-gradient-to-r from-violet-500 via-blue-400 to-violet-500" />
+                    ) : (
+                      <div
+                        className={`h-full rounded-full transition-all duration-300 ${
+                          downloadJob.status === 'completed'
+                            ? 'bg-emerald-500'
+                            : 'bg-gradient-to-r from-violet-500 to-blue-500'
+                        }`}
+                        style={{ width: `${downloadJob.percent}%` }}
+                      />
+                    )}
+                  </div>
+
+                  {/* Live Metrics: Downloaded MB, Speed MB/s, Elapsed Time */}
+                  <div
+                    translate="no"
+                    dir="ltr"
+                    className="notranslate mt-2.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-300 tabular-nums"
+                  >
+                    <span>
+                      {downloadedMb} MB
+                      {totalMb
+                        ? ` / ${downloadJob.isEstimatedTotal ? '~' : ''}${totalMb} MB`
+                        : ''}
+                    </span>
+                    <div className="flex items-center gap-3 text-slate-400">
+                      <span className="text-blue-300">{speedMb} MB/s</span>
+                      <span>⏱ {elapsedStr}</span>
+                    </div>
+                  </div>
+
+                  {(downloadJob.stalledProviderNoticeAr || downloadJob.stalledProviderNoticeEn) && (
+                    <div className="mt-2 flex items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-amber-200">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                      <span>
+                        {lang === 'ar'
+                          ? downloadJob.stalledProviderNoticeAr
+                          : downloadJob.stalledProviderNoticeEn}
+                      </span>
+                    </div>
+                  )}
+
+                  {downloadJob.triedProviders.length > 0 && (
+                    <div className="mt-2 text-[11px] text-slate-400">
+                      {lang === 'ar' ? 'المصادر المجربة: ' : 'Tried providers: '}
+                      <span translate="no" className="notranslate font-mono text-slate-300">
+                        {downloadJob.triedProviders.join(' → ')}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Slow Download / >150MB Fallback Card (keeps active download running) */}
+                {downloadJob.slowDownloadWarning && (
+                  <div className="rounded-2xl border border-amber-400/30 bg-[#0d0923]/90 p-4">
+                    <div className="flex items-center gap-2 text-xs font-bold text-amber-200">
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
+                      <span>
+                        {lang === 'ar'
+                          ? 'التحميل بطيء، حمّل مباشرة من أحد المصادر'
+                          : 'Download is slow — download directly from a source'}
+                      </span>
+                    </div>
+                    <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                      {TOP_FALLBACK_SOURCE_IDS.map((id) => {
+                        const src = ALTERNATIVE_SOURCES.find((s) => s.id === id);
+                        if (!src) return null;
+                        if (src.disabled) {
+                          return (
+                            <div
+                              key={src.id}
+                              aria-disabled="true"
+                              className="flex cursor-not-allowed items-center justify-center gap-1.5 rounded-xl border border-slate-700/60 bg-slate-900/60 px-3 py-2 text-xs font-semibold text-slate-400 opacity-75"
+                            >
+                              <span translate="no" className="notranslate">
+                                {src.name}
+                              </span>
+                              <span className="text-[10px]">
+                                ({lang === 'ar' ? 'معطّل' : 'Disabled'})
+                              </span>
+                            </div>
+                          );
+                        }
+                        const href = buildAlternativeSourceUrl(
+                          src,
+                          app.packageId,
+                          app.title,
+                          app.titleEn,
+                        );
+                        return (
+                          <a
+                            key={src.id}
+                            href={href}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            translate="no"
+                            className="notranslate flex items-center justify-center gap-1.5 rounded-xl border border-violet-400/30 bg-[#151038]/90 px-3 py-2 text-xs font-bold text-white transition-colors hover:border-blue-400/70 hover:bg-violet-600/25"
+                          >
+                            <span>{src.name}</span>
+                            <ExternalLink className="h-3 w-3 shrink-0 text-blue-300" />
+                          </a>
+                        );
+                      })}
+                    </div>
+                  </div>
                 )}
               </div>
-
-              <div className="flex items-center justify-between gap-2 text-xs font-semibold">
-                <span className="text-slate-200">
-                  {lang === 'ar' ? downloadJob.messageAr : downloadJob.messageEn}
-                </span>
-                <span className="shrink-0 font-mono text-blue-300 tabular-nums">
-                  {downloadJob.percent > 0 || (downloadJob.totalBytes && downloadJob.totalBytes > 0)
-                    ? `${downloadJob.percent}%`
-                    : '—'}
-                </span>
-              </div>
-
-              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
-                <div
-                  className={`h-full rounded-full transition-all duration-300 ${
-                    downloadJob.status === 'completed'
-                      ? 'bg-emerald-500'
-                      : 'bg-gradient-to-r from-violet-500 to-blue-500'
-                  }`}
-                  style={{ width: `${downloadJob.percent}%` }}
-                />
-              </div>
-
-              {downloadJob.triedProviders.length > 0 && (
-                <div className="mt-2 text-[11px] text-slate-400">
-                  {lang === 'ar' ? 'المصادر المجربة: ' : 'Tried providers: '}
-                  <span translate="no" className="notranslate font-mono text-slate-300">
-                    {downloadJob.triedProviders.join(' → ')}
-                  </span>
-                </div>
-              )}
-            </div>
-          )
+            );
+          })()
         )}
 
         {/* Store Screenshots Strip */}

@@ -66,7 +66,41 @@
     "ttlHours": 24,
     "maxEntries": 150
   },
-  "errorLogs": [],
+  "errorLogs": [
+    {
+      "id": "81cb65cf-737d-49e7-8944-d390ee19e57e",
+      "timestamp": "2026-11-29T18:55:59.075Z",
+      "level": "info",
+      "source": "download-pipeline",
+      "packageId": "org.videolan.vlc",
+      "message": "Job f2610c1c cancelled by user."
+    },
+    {
+      "id": "be7fcf1f-a47c-4648-bb2b-fd5adb06baa5",
+      "timestamp": "2026-11-29T18:55:59.065Z",
+      "level": "info",
+      "source": "memory:fetching:start",
+      "packageId": "org.videolan.vlc",
+      "message": "Job f2610c1c [fetching:start] RAM rss=194.7MB heapUsed=15.2/32.0MB external=5.5MB"
+    },
+    {
+      "id": "3a08ef65-9fd7-4945-a77f-a7a342dbe887",
+      "timestamp": "2026-11-29T18:55:59.064Z",
+      "level": "info",
+      "source": "memory:checking-cache:end",
+      "packageId": "org.videolan.vlc",
+      "message": "Job f2610c1c [checking-cache:end] RAM rss=194.5MB heapUsed=15.2/32.0MB external=5.5MB"
+    },
+    {
+      "id": "85a70277-e0c5-4b52-b156-ebe8686d26f7",
+      "timestamp": "2026-11-29T18:55:59.063Z",
+      "level": "info",
+      "source": "memory:checking-cache:start",
+      "packageId": "org.videolan.vlc",
+      "message": "Job f2610c1c [checking-cache:start] RAM rss=194.2MB heapUsed=15.2/32.0MB external=5.5MB"
+    }
+  ],
   "downloadLogs": [],
-  "reports": []
+  "reports": [],
+  "brokenSourceReports": []
 }

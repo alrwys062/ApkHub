@@ -292,6 +292,18 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
     void fetchDashboard();
   };
 
+  const handleClearBrokenSources = async (sourceId?: string) => {
+    if (!token) return;
+    const url = sourceId
+      ? `/api/admin/broken-sources/${encodeURIComponent(sourceId)}`
+      : '/api/admin/broken-sources';
+    await fetch(url, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    void fetchDashboard();
+  };
+
   const handleResolveReport = async (id: string, packageId?: string) => {
     if (!token) return;
     if (packageId) {
@@ -905,59 +917,126 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
       )}
 
       {dashboard && activeTab === 'reports' && (
-        <div className="apk-surface-card rounded-3xl p-6">
-          <h3 className="mb-4 text-base font-bold text-white">
-            {isAr ? 'بلاغات المستخدمين وطلبات DMCA' : 'User Reports & DMCA Notices'}
-          </h3>
-          {dashboard.reports.length === 0 ? (
-            <p className="text-sm text-slate-400">
-              {isAr ? 'لا توجد بلاغات حالياً.' : 'No reports submitted.'}
-            </p>
-          ) : (
-            <div className="space-y-3">
-              {dashboard.reports.map((rep) => (
-                <div
-                  key={rep.id}
-                  className="flex flex-col justify-between gap-3 rounded-2xl border border-violet-400/15 bg-[#100c2a] p-4 sm:flex-row sm:items-center"
+        <div className="space-y-6">
+          {/* Frequently Reported Broken Alternative Sources */}
+          <div className="apk-surface-card rounded-3xl p-6">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <h3 className="text-base font-bold text-white">
+                {isAr ? 'المصادر البديلة المبلّغ عنها كثيراً' : 'Frequently Reported Broken Sources'}
+              </h3>
+              {dashboard.brokenSourceSummary && dashboard.brokenSourceSummary.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleClearBrokenSources()}
+                  className="rounded-lg border border-violet-400/25 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:bg-violet-500/20"
                 >
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="font-mono font-bold text-white" dir="ltr">
-                        {rep.packageId}
-                      </span>
-                      <span className="text-amber-300">[{rep.type}]</span>
-                      <span className={rep.status === 'resolved' ? 'text-emerald-400' : 'text-rose-300'}>
-                        {rep.status}
-                      </span>
+                  {isAr ? 'مسح الكل' : 'Clear All'}
+                </button>
+              )}
+            </div>
+
+            {!dashboard.brokenSourceSummary || dashboard.brokenSourceSummary.length === 0 ? (
+              <p className="text-sm text-slate-400">
+                {isAr ? 'لا توجد بلاغات عن روابط بديلة معطلة حالياً.' : 'No broken alternative source reports yet.'}
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {dashboard.brokenSourceSummary.map((item) => (
+                  <div
+                    key={item.sourceId}
+                    className="flex flex-col justify-between gap-3 rounded-2xl border border-violet-400/15 bg-[#100c2a] p-4 sm:flex-row sm:items-center"
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                        <span translate="no" className="notranslate font-bold text-white">
+                          {item.sourceName}
+                        </span>
+                        <span className="rounded-md bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-300 tabular-nums">
+                          {item.count} {isAr ? 'بلاغ' : item.count === 1 ? 'report' : 'reports'}
+                        </span>
+                        <span className="text-[11px] text-slate-400">
+                          {new Date(item.lastReportedAt).toLocaleString()}
+                        </span>
+                      </div>
+                      {item.recentPackages.length > 0 && (
+                        <div
+                          translate="no"
+                          dir="ltr"
+                          className="notranslate mt-1 font-mono text-[11px] text-slate-300"
+                        >
+                          {item.recentPackages.join(', ')}
+                        </div>
+                      )}
                     </div>
-                    <p className="mt-1 text-xs text-slate-300">{rep.details}</p>
-                    {rep.email && (
-                      <div className="mt-1 font-mono text-[11px] text-slate-400">{rep.email}</div>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleClearBrokenSources(item.sourceId)}
+                      className="shrink-0 rounded-xl border border-violet-400/25 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-violet-500/20"
+                    >
+                      {isAr ? 'مسح' : 'Clear'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* User Reports & DMCA Notices */}
+          <div className="apk-surface-card rounded-3xl p-6">
+            <h3 className="mb-4 text-base font-bold text-white">
+              {isAr ? 'بلاغات المستخدمين وطلبات DMCA' : 'User Reports & DMCA Notices'}
+            </h3>
+            {dashboard.reports.length === 0 ? (
+              <p className="text-sm text-slate-400">
+                {isAr ? 'لا توجد بلاغات حالياً.' : 'No reports submitted.'}
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {dashboard.reports.map((rep) => (
+                  <div
+                    key={rep.id}
+                    className="flex flex-col justify-between gap-3 rounded-2xl border border-violet-400/15 bg-[#100c2a] p-4 sm:flex-row sm:items-center"
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-mono font-bold text-white" dir="ltr">
+                          {rep.packageId}
+                        </span>
+                        <span className="text-amber-300">[{rep.type}]</span>
+                        <span className={rep.status === 'resolved' ? 'text-emerald-400' : 'text-rose-300'}>
+                          {rep.status}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-slate-300">{rep.details}</p>
+                      {rep.email && (
+                        <div className="mt-1 font-mono text-[11px] text-slate-400">{rep.email}</div>
+                      )}
+                    </div>
+
+                    {rep.status === 'open' && (
+                      <div className="flex shrink-0 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleResolveReport(rep.id, rep.packageId)}
+                          className="rounded-xl bg-rose-600/80 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-600"
+                        >
+                          {isAr ? 'حظر وإغلاق' : 'Block & Resolve'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleResolveReport(rep.id)}
+                          className="rounded-xl border border-violet-400/25 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-violet-500/20"
+                        >
+                          {isAr ? 'إغلاق' : 'Dismiss'}
+                        </button>
+                      </div>
                     )}
                   </div>
-
-                  {rep.status === 'open' && (
-                    <div className="flex shrink-0 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleResolveReport(rep.id, rep.packageId)}
-                        className="rounded-xl bg-rose-600/80 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-600"
-                      >
-                        {isAr ? 'حظر وإغلاق' : 'Block & Resolve'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleResolveReport(rep.id)}
-                        className="rounded-xl border border-violet-400/25 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-violet-500/20"
-                      >
-                        {isAr ? 'إغلاق' : 'Dismiss'}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

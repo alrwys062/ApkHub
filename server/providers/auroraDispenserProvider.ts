@@ -10,6 +10,7 @@ import { checkFdroidPackageExists } from '../utils/fdroid.ts';
 import {
   FileTooLargeError,
   MAX_PACKAGE_BYTES,
+  StreamStalledError,
   streamWebBodyToFileWithSha256,
 } from '../utils/streaming.ts';
 
@@ -46,7 +47,7 @@ export const auroraDispenserProvider: ApkProvider = {
         0,
         'جاري التحقق السريع من مستودع F-Droid وخادم Aurora Dispenser (مهلة 10 ثوانٍ)...',
         'Checking F-Droid index & Aurora Dispenser (10s timeout)...',
-        { downloadedBytes: 0, totalBytes: null },
+        { downloadedBytes: 0, totalBytes: null, speedBytesPerSec: 0 },
       );
 
       let fdroidReason = 'Not published on F-Droid';
@@ -80,7 +81,7 @@ export const auroraDispenserProvider: ApkProvider = {
                 0,
                 'جلب الحزمة الموقّعة من مستودع F-Droid...',
                 'Fetching signed APK from F-Droid repository...',
-                { downloadedBytes: 0, totalBytes: null },
+                { downloadedBytes: 0, totalBytes: null, speedBytesPerSec: 0 },
               );
 
               const apkRes = await undiciFetch(apkUrl, {
@@ -98,7 +99,7 @@ export const auroraDispenserProvider: ApkProvider = {
                   destPath: outFile,
                   maxBytes: MAX_PACKAGE_BYTES,
                   signal: combinedSignal,
-                  onProgress: (downloadedBytes, totalBytes) => {
+                  onProgress: (downloadedBytes, totalBytes, speedBytesPerSec) => {
                     const pct =
                       totalBytes && totalBytes > 0
                         ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
@@ -112,7 +113,7 @@ export const auroraDispenserProvider: ApkProvider = {
                       pct,
                       `جلب من F-Droid (${mbStr}${totalStr})...`,
                       `Fetching from F-Droid (${mbStr}${totalStr})...`,
-                      { downloadedBytes, totalBytes },
+                      { downloadedBytes, totalBytes, speedBytesPerSec },
                     );
                   },
                 });
@@ -156,6 +157,13 @@ export const auroraDispenserProvider: ApkProvider = {
             return {
               success: false,
               fileTooLarge: true,
+              error: err.message,
+            };
+          }
+          if (err instanceof StreamStalledError) {
+            return {
+              success: false,
+              stallTimedOut: true,
               error: err.message,
             };
           }
