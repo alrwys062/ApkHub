@@ -16,6 +16,7 @@ import {
   verifyAdminToken,
 } from '../utils/store.ts';
 import { cleanupExpiredCache, getCacheEntryByKey, listCacheEntries } from '../utils/cache.ts';
+import { buildContentDisposition } from '../utils/bundler.ts';
 import { getProvidersAvailability } from '../providers/registry.ts';
 import { AppNotFoundError, lookupAppMetadata, PaidAppError } from '../services/playMetadata.ts';
 import { getJobRecord, startDownloadJob } from '../services/downloadManager.ts';
@@ -324,10 +325,15 @@ export function createApiRouter(): express.Router {
     }
 
     const { entry, filePath } = found;
-    const safeFilename = entry.filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const isXapk =
+      entry.filename.toLowerCase().endsWith('.xapk') ||
+      entry.filename.toLowerCase().endsWith('.apks') ||
+      entry.format.toUpperCase().includes('XAPK');
 
-    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+    const mimeType = isXapk ? 'application/octet-stream' : 'application/vnd.android.package-archive';
+
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Content-Disposition', buildContentDisposition(entry.filename));
     res.setHeader('Content-Length', String(entry.sizeBytes));
     res.setHeader('X-File-SHA256', entry.sha256);
 
@@ -466,6 +472,7 @@ export function createApiRouter(): express.Router {
         .sort((a, b) => a.priority - b.priority),
       blockedPackages: store.blockedPackages,
       errorLogs: store.errorLogs,
+      downloadLogs: store.downloadLogs,
       reports: store.reports,
       cacheEntries: cacheInfo.entries,
       cacheSettings: store.cacheSettings,
@@ -585,6 +592,13 @@ export function createApiRouter(): express.Router {
   router.delete('/admin/logs', requireAdmin, (_req, res) => {
     const store = getStore();
     store.errorLogs = [];
+    saveStore();
+    res.json({ ok: true });
+  });
+
+  router.delete('/admin/download-logs', requireAdmin, (_req, res) => {
+    const store = getStore();
+    store.downloadLogs = [];
     saveStore();
     res.json({ ok: true });
   });

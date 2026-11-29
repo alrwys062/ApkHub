@@ -255,8 +255,16 @@ async function fetchFromGooglePlay(
           filename: cached.filename,
           sizeBytes: cached.sizeBytes,
           sha256: cached.sha256,
+          certSha256: cached.certSha256 ?? null,
           format: cached.format,
           providerUsed: cached.providerUsed,
+          sourceUsed: cached.sourceUsed || cached.providerUsed,
+          versionName: cached.versionName ?? null,
+          requestedArch: cached.arch,
+          actualArch: cached.actualArch || cached.arch,
+          isSplitArchive:
+            cached.isSplitArchive ?? cached.filename.toLowerCase().endsWith('.xapk'),
+          fallbackToArmv7: cached.fallbackToArmv7 ?? false,
           expiresAt: cached.expiresAt,
         }
       : null,
@@ -332,8 +340,16 @@ async function fetchFromFDroid(packageId: string, country: string, lang: string)
             filename: cached.filename,
             sizeBytes: cached.sizeBytes,
             sha256: cached.sha256,
+            certSha256: cached.certSha256 ?? null,
             format: cached.format,
             providerUsed: cached.providerUsed,
+            sourceUsed: cached.sourceUsed || cached.providerUsed,
+            versionName: cached.versionName ?? null,
+            requestedArch: cached.arch,
+            actualArch: cached.actualArch || cached.arch,
+            isSplitArchive:
+              cached.isSplitArchive ?? cached.filename.toLowerCase().endsWith('.xapk'),
+            fallbackToArmv7: cached.fallbackToArmv7 ?? false,
             expiresAt: cached.expiresAt,
           }
         : null,

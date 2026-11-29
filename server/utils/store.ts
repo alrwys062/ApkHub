@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import type {
   BlockedPackageEntry,
+  DownloadLogEntry,
   ErrorLogEntry,
   ProviderConfig,
   ReportEntry,
@@ -36,6 +37,7 @@ export interface StoreSchema {
     maxEntries: number;
   };
   errorLogs: ErrorLogEntry[];
+  downloadLogs: DownloadLogEntry[];
   reports: ReportEntry[];
 }
 
@@ -105,6 +107,7 @@ function createDefaultStore(): StoreSchema {
       maxEntries: 150,
     },
     errorLogs: [],
+    downloadLogs: [],
     reports: [],
   };
 }
@@ -151,6 +154,7 @@ function loadStoreFromDisk(): StoreSchema {
       },
       cacheSettings: { ...defaults.cacheSettings, ...(parsed.cacheSettings || {}) },
       errorLogs: Array.isArray(parsed.errorLogs) ? parsed.errorLogs : [],
+      downloadLogs: Array.isArray(parsed.downloadLogs) ? parsed.downloadLogs : [],
       reports: Array.isArray(parsed.reports) ? parsed.reports : [],
     };
 
@@ -187,6 +191,19 @@ export function appendLog(entry: Omit<ErrorLogEntry, 'id' | 'timestamp'>): void 
   storeState.errorLogs.unshift(full);
   if (storeState.errorLogs.length > 200) {
     storeState.errorLogs = storeState.errorLogs.slice(0, 200);
+  }
+  saveStore();
+}
+
+export function appendDownloadLog(entry: Omit<DownloadLogEntry, 'id' | 'timestamp'>): void {
+  const full: DownloadLogEntry = {
+    id: crypto.randomUUID(),
+    timestamp: new Date().toISOString(),
+    ...entry,
+  };
+  storeState.downloadLogs.unshift(full);
+  if (storeState.downloadLogs.length > 300) {
+    storeState.downloadLogs = storeState.downloadLogs.slice(0, 300);
   }
   saveStore();
 }

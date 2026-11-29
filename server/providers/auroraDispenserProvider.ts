@@ -77,6 +77,7 @@ export const auroraDispenserProvider: ApkProvider = {
                 appTitle: ctx.appTitle,
                 workDir: ctx.workDir,
                 preferredFormat: ctx.preferredFormat,
+                reportedVersion: data.packages?.[0]?.versionName || null,
               });
               if (bundled) {
                 return {
@@ -84,6 +85,11 @@ export const auroraDispenserProvider: ApkProvider = {
                   filePath: bundled.filePath,
                   filename: bundled.filename,
                   format: bundled.format,
+                  sourceUsed: 'f-droid-repo',
+                  versionName: bundled.versionName,
+                  actualArch: ctx.arch,
+                  isSplitArchive: bundled.isSplitArchive,
+                  fallbackToArmv7: false,
                   includesObb: bundled.includesObb,
                   splitCount: bundled.splitCount,
                 };

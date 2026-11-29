@@ -19,6 +19,11 @@ export interface ProviderDownloadResult {
   filePath?: string;
   filename?: string;
   format?: string;
+  sourceUsed?: string;
+  versionName?: string | null;
+  actualArch?: ArchType;
+  isSplitArchive?: boolean;
+  fallbackToArmv7?: boolean;
   includesObb?: boolean;
   splitCount?: number;
   error?: string;

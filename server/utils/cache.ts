@@ -138,11 +138,17 @@ export function getCacheEntryByKey(cacheKey: string): { entry: CacheEntry; fileP
 export async function storeInCache(params: {
   packageId: string;
   arch: ArchType;
+  actualArch?: ArchType;
   androidApi: number;
   format: string;
   sourceFilePath: string;
   filename: string;
   providerUsed: string;
+  sourceUsed?: string;
+  versionName?: string | null;
+  certSha256?: string | null;
+  isSplitArchive?: boolean;
+  fallbackToArmv7?: boolean;
   includesObb: boolean;
   splitCount: number;
 }): Promise<CacheEntry> {
@@ -162,12 +168,18 @@ export async function storeInCache(params: {
     cacheKey,
     packageId: params.packageId,
     arch: params.arch,
+    actualArch: params.actualArch || params.arch,
     androidApi: params.androidApi,
     format: params.format,
     filename: params.filename,
     sizeBytes: stat.size,
     sha256,
+    certSha256: params.certSha256 ?? null,
     providerUsed: params.providerUsed,
+    sourceUsed: params.sourceUsed || params.providerUsed,
+    versionName: params.versionName ?? null,
+    isSplitArchive: Boolean(params.isSplitArchive),
+    fallbackToArmv7: Boolean(params.fallbackToArmv7),
     includesObb: params.includesObb,
     splitCount: params.splitCount,
     createdAt: now.toISOString(),

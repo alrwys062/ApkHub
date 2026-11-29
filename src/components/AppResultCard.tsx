@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Download,
@@ -13,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { AppMetadata, ArchType, DownloadJobEvent, PackageFormat } from '../../shared/types';
+import { buildDownloadFilename } from '../../shared/filename';
 import { ANDROID_VERSIONS } from '../../shared/deviceProfiles';
 import type { Lang } from '../i18n/translations';
 import { TRANSLATIONS } from '../i18n/translations';
@@ -63,16 +65,50 @@ export function AppResultCard({
   const t = TRANSLATIONS[lang];
   const [iconBroken, setIconBroken] = useState(false);
   const [copiedSha, setCopiedSha] = useState(false);
+  const [copiedCert, setCopiedCert] = useState(false);
   const [zoomedShot, setZoomedShot] = useState<string | null>(null);
 
-  const handleCopySha = async (sha: string) => {
+  const copyToClipboard = async (value: string, onSuccess: () => void) => {
     try {
-      await navigator.clipboard.writeText(sha);
-      setCopiedSha(true);
-      setTimeout(() => setCopiedSha(false), 1800);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+        onSuccess();
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = value;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      if (copied) {
+        onSuccess();
+      }
     } catch {
       // ignore clipboard restrictions
     }
+  };
+
+  const handleCopySha = (sha: string) => {
+    void copyToClipboard(sha, () => {
+      setCopiedSha(true);
+      setTimeout(() => setCopiedSha(false), 1800);
+    });
+  };
+
+  const handleCopyCert = (certSha: string) => {
+    void copyToClipboard(certSha, () => {
+      setCopiedCert(true);
+      setTimeout(() => setCopiedCert(false), 1800);
+    });
   };
 
   if (loading) {
@@ -163,8 +199,49 @@ export function AppResultCard({
   }
 
   const activeSha = downloadJob?.result?.sha256 || app.cachedAvailable?.sha256 || '';
+  const activeCertSha = downloadJob?.result?.certSha256 ?? app.cachedAvailable?.certSha256 ?? null;
+  const activeSource =
+    downloadJob?.result?.sourceUsed ||
+    downloadJob?.result?.providerUsed ||
+    app.cachedAvailable?.sourceUsed ||
+    app.cachedAvailable?.providerUsed ||
+    '';
+  const activeProvider =
+    downloadJob?.result?.providerUsed || app.cachedAvailable?.providerUsed || '';
+  const displaySourceLabel =
+    activeSource && activeProvider && activeSource !== activeProvider
+      ? `${activeProvider} (${activeSource})`
+      : activeSource;
+  const isApkPure = activeSource.toLowerCase().includes('apk-pure');
   const activeDownloadUrl = downloadJob?.result?.downloadUrl || '';
-  const activeFilename = downloadJob?.result?.filename || '';
+  const activeFilename =
+    downloadJob?.result?.filename || app.cachedAvailable?.filename || '';
+  const previewFilename =
+    activeFilename ||
+    buildDownloadFilename({
+      appTitle: app.title,
+      packageId: app.packageId,
+      versionName: app.version,
+      extension: format,
+    });
+  const activeFileFormat =
+    downloadJob?.result?.format ||
+    app.cachedAvailable?.format ||
+    (format === 'xapk' ? 'XAPK' : 'APK');
+  const activeSizeDisplay = downloadJob?.result?.sizeBytes
+    ? formatBytes(downloadJob.result.sizeBytes)
+    : app.cachedAvailable?.sizeBytes
+      ? formatBytes(app.cachedAvailable.sizeBytes)
+      : app.size;
+  const isXapkResult = Boolean(
+    downloadJob?.result?.isSplitArchive ||
+      app.cachedAvailable?.isSplitArchive ||
+      activeFileFormat.toUpperCase().includes('XAPK') ||
+      activeFilename.toLowerCase().endsWith('.xapk'),
+  );
+  const isArmv7Fallback = Boolean(
+    downloadJob?.result?.fallbackToArmv7 || app.cachedAvailable?.fallbackToArmv7,
+  );
 
   return (
     <div className="apk-surface-card rounded-3xl p-6 sm:p-7">
@@ -304,6 +381,34 @@ export function AppResultCard({
         </div>
       </div>
 
+      {/* File Type, Size & Final Filename Preview Before Download */}
+      <div className="mt-4 rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-300 tabular-nums">
+            <span>
+              <span className="text-slate-400">{t.fileTypeLabel}: </span>
+              <span className="font-mono font-bold text-emerald-300">{activeFileFormat}</span>
+            </span>
+            <span aria-hidden="true" className="text-slate-600">
+              ·
+            </span>
+            <span>
+              <span className="text-slate-400">{t.fileSizeLabel}: </span>
+              <span className="font-semibold text-white">{activeSizeDisplay}</span>
+            </span>
+          </div>
+          <span className="font-mono text-[11px] text-slate-400" dir="ltr">
+            {downloadJob?.result?.actualArch || app.cachedAvailable?.actualArch || arch}
+          </span>
+        </div>
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className="font-semibold text-slate-400">{t.finalFilenameLabel}:</span>
+          <span className="truncate font-mono font-semibold text-violet-200 select-text" dir="ltr">
+            {previewFilename}
+          </span>
+        </div>
+      </div>
+
       {/* Turnstile Captcha if configured */}
       {turnstileSiteKey && (
         <div className="mt-4">
@@ -382,11 +487,15 @@ export function AppResultCard({
             <div className="mt-4 flex flex-col gap-3 border-t border-violet-400/15 pt-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs text-slate-300 tabular-nums">
-                  <span className="font-mono font-semibold text-white">{activeFilename}</span>
+                  <span className="font-mono font-semibold text-white select-text" dir="ltr">
+                    {activeFilename}
+                  </span>
                   {' · '}
                   <span>{formatBytes(downloadJob.result?.sizeBytes || 0)}</span>
                   {' · '}
-                  <span className="text-emerald-300">{downloadJob.result?.format}</span>
+                  <span className="font-mono font-bold text-emerald-300">
+                    {downloadJob.result?.format}
+                  </span>
                 </div>
                 <a
                   href={activeDownloadUrl}
@@ -397,6 +506,10 @@ export function AppResultCard({
                   <span>{t.saveFileBtn}</span>
                 </a>
               </div>
+
+              {isArmv7Fallback && (
+                <p className="text-[11px] text-blue-200/90">{t.armv7FallbackNotice}</p>
+              )}
             </div>
           )}
 
@@ -408,23 +521,112 @@ export function AppResultCard({
         </div>
       )}
 
-      {/* SHA256 Checksum Bar */}
-      {activeSha && (
-        <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2.5 text-xs">
-          <div className="min-w-0">
-            <span className="font-semibold text-slate-400">{t.sha256Label}: </span>
-            <span className="block truncate font-mono text-emerald-300 tabular-nums" dir="ltr">
-              {activeSha}
-            </span>
+      {isXapkResult && (downloadJob?.status === 'completed' || Boolean(app.cachedAvailable?.isSplitArchive)) && (
+        <div className="mt-4 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+            <div className="space-y-1.5">
+              <p className="font-semibold leading-relaxed">{t.xapkSplitNotice}</p>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] font-bold">
+                <a
+                  href="https://github.com/Aefyr/SAI/releases"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-amber-200 underline decoration-amber-300/60 underline-offset-4 hover:text-white"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>{t.installSaiLabel}</span>
+                </a>
+                <a
+                  href="https://f-droid.org/packages/com.aefyr.sai.fdroid/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-amber-200 underline decoration-amber-300/60 underline-offset-4 hover:text-white"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>{t.installSaiFdroidLabel}</span>
+                </a>
+                <a
+                  href="https://auroraoss.com/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-violet-200 underline decoration-violet-300/60 underline-offset-4 hover:text-white"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>{t.installAuroraLabel}</span>
+                </a>
+              </div>
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={() => handleCopySha(activeSha)}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-violet-400/20 px-2.5 py-1 text-xs text-slate-200 hover:bg-violet-500/20"
-          >
-            {copiedSha ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-            <span>{copiedSha ? t.copied : t.copy}</span>
-          </button>
+        </div>
+      )}
+
+      {/* Source Used, APKPure Warning, File SHA256 & Signing Certificate SHA-256 */}
+      {(displaySourceLabel || activeSha) && (
+        <div className="mt-4 space-y-2.5">
+          {displaySourceLabel && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2 text-xs">
+              <span className="font-semibold text-slate-400">{t.sourceUsedLabel}:</span>
+              <span className="font-mono font-semibold text-blue-300" dir="ltr">
+                {displaySourceLabel}
+              </span>
+            </div>
+          )}
+
+          {isApkPure && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+              <span className="leading-relaxed font-medium">{t.apkPureWarning}</span>
+            </div>
+          )}
+
+          {activeSha && (
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2.5 text-xs">
+              <div className="min-w-0">
+                <span className="font-semibold text-slate-400">{t.sha256Label}: </span>
+                <span className="block truncate font-mono text-emerald-300 tabular-nums select-text" dir="ltr">
+                  {activeSha}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleCopySha(activeSha)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-violet-400/20 px-2.5 py-1 text-xs text-slate-200 hover:bg-violet-500/20"
+              >
+                {copiedSha ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copiedSha ? t.copied : t.copy}</span>
+              </button>
+            </div>
+          )}
+
+          {activeSha && (
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2.5 text-xs">
+              <div className="min-w-0">
+                <span className="font-semibold text-slate-400">{t.certSha256Label}: </span>
+                {activeCertSha ? (
+                  <span className="block truncate font-mono text-violet-200 tabular-nums select-text" dir="ltr">
+                    {activeCertSha}
+                  </span>
+                ) : (
+                  <span className="block text-slate-400">{t.certSha256Unavailable}</span>
+                )}
+              </div>
+              {activeCertSha && (
+                <button
+                  type="button"
+                  onClick={() => handleCopyCert(activeCertSha)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-violet-400/20 px-2.5 py-1 text-xs text-slate-200 hover:bg-violet-500/20"
+                >
+                  {copiedCert ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  <span>{copiedCert ? t.copied : t.copy}</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 

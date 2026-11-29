@@ -27,8 +27,15 @@ export interface AppMetadata {
     filename: string;
     sizeBytes: number;
     sha256: string;
+    certSha256?: string | null;
     format: string;
     providerUsed: string;
+    sourceUsed?: string;
+    versionName?: string | null;
+    requestedArch?: ArchType;
+    actualArch?: ArchType;
+    isSplitArchive?: boolean;
+    fallbackToArmv7?: boolean;
     expiresAt: string;
   } | null;
 }
@@ -59,8 +66,15 @@ export interface DownloadJobEvent {
     filename: string;
     sizeBytes: number;
     sha256: string;
+    certSha256?: string | null;
     format: string;
     providerUsed: string;
+    sourceUsed?: string;
+    versionName?: string | null;
+    requestedArch?: ArchType;
+    actualArch?: ArchType;
+    isSplitArchive?: boolean;
+    fallbackToArmv7?: boolean;
     fromCache: boolean;
     expiresAt: string;
     includesObb: boolean;
@@ -85,6 +99,22 @@ export interface ErrorLogEntry {
   message: string;
 }
 
+export interface DownloadLogEntry {
+  id: string;
+  timestamp: string;
+  packageId: string;
+  appTitle: string;
+  filename: string;
+  format: string;
+  sizeBytes: number;
+  requestedArch: ArchType;
+  actualArch: ArchType;
+  versionName?: string | null;
+  providerUsed: string;
+  sourceUsed: string;
+  fromCache: boolean;
+}
+
 export interface ReportEntry {
   id: string;
   timestamp: string;
@@ -99,12 +129,18 @@ export interface CacheEntry {
   cacheKey: string;
   packageId: string;
   arch: ArchType;
+  actualArch?: ArchType;
   androidApi: number;
   format: string;
   filename: string;
   sizeBytes: number;
   sha256: string;
+  certSha256?: string | null;
   providerUsed: string;
+  sourceUsed?: string;
+  versionName?: string | null;
+  isSplitArchive?: boolean;
+  fallbackToArmv7?: boolean;
   includesObb: boolean;
   splitCount: number;
   createdAt: string;
@@ -124,6 +160,7 @@ export interface AdminDashboardData {
   providers: ProviderConfig[];
   blockedPackages: BlockedPackageEntry[];
   errorLogs: ErrorLogEntry[];
+  downloadLogs: DownloadLogEntry[];
   reports: ReportEntry[];
   cacheEntries: CacheEntry[];
   cacheSettings: {

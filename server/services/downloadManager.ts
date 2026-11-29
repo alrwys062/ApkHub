@@ -3,10 +3,16 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import type { ArchType, DownloadJobEvent, PackageFormat } from '../../shared/types.ts';
-import { appendLog, getStore, saveStore } from '../utils/store.ts';
+import { buildDownloadFilename, sanitizeVersionForFilename } from '../../shared/filename.ts';
+import { appendDownloadLog, appendLog, getStore, saveStore } from '../utils/store.ts';
 import { findValidCacheEntry, storeInCache } from '../utils/cache.ts';
 import { PROVIDERS_MAP } from '../providers/registry.ts';
-import { summarizeSingleLineError, verifyArchiveArchitecture } from '../utils/bundler.ts';
+import {
+  extractApkSigningCertSha256,
+  inspectArchiveContents,
+  summarizeSingleLineError,
+  verifyArchiveArchitecture,
+} from '../utils/bundler.ts';
 import { resolveConfinedPath, resolveProxyUrlForCountry } from '../utils/validation.ts';
 
 const TMP_BASE_DIR = path.resolve(process.cwd(), 'server', 'tmp');
@@ -95,6 +101,25 @@ async function runPipeline(
       store.stats.totalDownloads += 1;
       saveStore();
 
+      const resolvedSource = cached.sourceUsed || cached.providerUsed;
+      const actualArch = cached.actualArch || cached.arch;
+      const isSplitArchive =
+        cached.isSplitArchive ?? cached.filename.toLowerCase().endsWith('.xapk');
+
+      appendDownloadLog({
+        packageId: params.packageId,
+        appTitle: params.appTitle,
+        filename: cached.filename,
+        format: cached.format,
+        sizeBytes: cached.sizeBytes,
+        requestedArch: params.arch,
+        actualArch,
+        versionName: cached.versionName ?? null,
+        providerUsed: cached.providerUsed,
+        sourceUsed: resolvedSource,
+        fromCache: true,
+      });
+
       emitJobEvent(jobId, {
         jobId,
         packageId: params.packageId,
@@ -110,8 +135,15 @@ async function runPipeline(
           filename: cached.filename,
           sizeBytes: cached.sizeBytes,
           sha256: cached.sha256,
+          certSha256: cached.certSha256 ?? null,
           format: cached.format,
           providerUsed: cached.providerUsed,
+          sourceUsed: resolvedSource,
+          versionName: cached.versionName ?? null,
+          requestedArch: params.arch,
+          actualArch,
+          isSplitArchive,
+          fallbackToArmv7: Boolean(cached.fallbackToArmv7),
           fromCache: true,
           expiresAt: cached.expiresAt,
           includesObb: cached.includesObb,
@@ -146,6 +178,9 @@ async function runPipeline(
 
       triedProviders.push(provider.id);
 
+      // apkeep executes up to 3 internal 30s steps (apk-pure -> armeabi-v7a fallback -> f-droid), so give its wrapper 95s
+      const budgetMs = provider.id === 'apkeep' ? 95_000 : PROVIDER_TIMEOUT_MS;
+
       emitJobEvent(jobId, {
         jobId,
         packageId: params.packageId,
@@ -153,8 +188,8 @@ async function runPipeline(
         percent: Math.min(80, 15 + triedProviders.length * 16),
         activeProvider: provider.id,
         triedProviders: [...triedProviders],
-        messageAr: `جاري محاولة السحب عبر ${provider.name} (مهلة 30 ثانية)...`,
-        messageEn: `Attempting download via ${provider.name} (30s timeout)...`,
+        messageAr: `جاري محاولة السحب عبر ${provider.name} (مهلة 30 ثانية لكل مصدر)...`,
+        messageEn: `Attempting download via ${provider.name} (30s timeout per source)...`,
       });
 
       const providerSubDir = resolveConfinedPath(workDir, provider.id);
@@ -167,12 +202,12 @@ async function runPipeline(
       const timeoutPromise = new Promise<{ success: false; error: string }>((resolve) => {
         timerId = setTimeout(() => {
           timedOut = true;
-          controller.abort(new Error('Provider exceeded 30-second timeout'));
+          controller.abort(new Error(`Provider exceeded ${Math.round(budgetMs / 1000)}s timeout`));
           resolve({
             success: false,
-            error: `Timed out after 30s (${provider.name} did not complete within 30 seconds).`,
+            error: `Timed out after ${Math.round(budgetMs / 1000)}s.`,
           });
-        }, PROVIDER_TIMEOUT_MS);
+        }, budgetMs);
       });
 
       let result;
@@ -216,7 +251,8 @@ async function runPipeline(
       }
 
       if (result.success && result.filePath && result.filename) {
-        const archCheck = await verifyArchiveArchitecture(result.filePath, params.arch);
+        const expectedArch = result.fallbackToArmv7 ? 'armeabi-v7a' : params.arch;
+        const archCheck = await verifyArchiveArchitecture(result.filePath, expectedArch);
         if (!archCheck.valid) {
           const mismatchReason = `[ARCH MISMATCH] ${provider.name}: ${archCheck.reason}`;
           providerErrors.push(mismatchReason);
@@ -236,24 +272,70 @@ async function runPipeline(
           percent: 92,
           activeProvider: provider.id,
           triedProviders: [...triedProviders],
-          messageAr: 'جاري حساب البصمة SHA256 وحفظ الملف في الكاش...',
-          messageEn: 'Calculating SHA256 checksum & caching for 24 hours...',
+          messageAr: 'جاري فحص صيغة الحزمة وحساب البصمة SHA256 وشهادة التوقيع...',
+          messageEn: 'Inspecting archive format, file SHA256 & signing certificate SHA-256...',
         });
+
+        const inspected = await inspectArchiveContents(result.filePath);
+        const resolvedVersion =
+          sanitizeVersionForFilename(inspected.versionName) ||
+          sanitizeVersionForFilename(result.versionName) ||
+          null;
+        const resolvedExtension = inspected.extension;
+        const resolvedFormat = inspected.format;
+        const isSplitArchive = inspected.isXapk || Boolean(result.isSplitArchive);
+
+        const standardizedFilename = buildDownloadFilename({
+          appTitle: params.appTitle,
+          packageId: params.packageId,
+          versionName: resolvedVersion,
+          extension: resolvedExtension,
+        });
+
+        const certSha256 = await extractApkSigningCertSha256(result.filePath);
+        const resolvedSource = result.sourceUsed || provider.id;
 
         const cachedEntry = await storeInCache({
           packageId: params.packageId,
           arch: params.arch,
+          actualArch: expectedArch,
           androidApi: params.androidApi,
-          format: result.format || 'APK',
+          format: resolvedFormat,
           sourceFilePath: result.filePath,
-          filename: result.filename,
+          filename: standardizedFilename,
           providerUsed: provider.id,
-          includesObb: Boolean(result.includesObb),
-          splitCount: result.splitCount || 1,
+          sourceUsed: resolvedSource,
+          versionName: resolvedVersion,
+          certSha256,
+          isSplitArchive,
+          fallbackToArmv7: Boolean(result.fallbackToArmv7),
+          includesObb: inspected.includesObb || Boolean(result.includesObb),
+          splitCount: Math.max(inspected.splitCount, result.splitCount || 1),
         });
 
         store.stats.totalDownloads += 1;
         saveStore();
+
+        appendLog({
+          level: result.fallbackToArmv7 || isSplitArchive ? 'warn' : 'info',
+          source: `download:${resolvedSource}`,
+          packageId: params.packageId,
+          message: `Requested arch: ${params.arch} | Downloaded arch: ${expectedArch} | Actual file: ${cachedEntry.filename} (${cachedEntry.format}, ${cachedEntry.sizeBytes} bytes)${result.fallbackToArmv7 ? ' [fallback armeabi-v7a for standard APK]' : ''}${isSplitArchive ? ' [split XAPK archive]' : ''}`,
+        });
+
+        appendDownloadLog({
+          packageId: params.packageId,
+          appTitle: params.appTitle,
+          filename: cachedEntry.filename,
+          format: cachedEntry.format,
+          sizeBytes: cachedEntry.sizeBytes,
+          requestedArch: params.arch,
+          actualArch: expectedArch,
+          versionName: resolvedVersion,
+          providerUsed: cachedEntry.providerUsed,
+          sourceUsed: resolvedSource,
+          fromCache: false,
+        });
 
         emitJobEvent(jobId, {
           jobId,
@@ -262,16 +344,23 @@ async function runPipeline(
           percent: 100,
           activeProvider: provider.id,
           triedProviders: [...triedProviders],
-          messageAr: `اكتمل التجهيز عبر ${provider.name} بنجاح.`,
-          messageEn: `Package ready via ${provider.name} with verified SHA256.`,
+          messageAr: `اكتمل التجهيز عبر ${resolvedSource} بنجاح.`,
+          messageEn: `Package ready via ${resolvedSource} with verified SHA256.`,
           result: {
             cacheKey: cachedEntry.cacheKey,
             downloadUrl: `/api/download/file/${cachedEntry.cacheKey}`,
             filename: cachedEntry.filename,
             sizeBytes: cachedEntry.sizeBytes,
             sha256: cachedEntry.sha256,
+            certSha256: cachedEntry.certSha256 ?? null,
             format: cachedEntry.format,
             providerUsed: cachedEntry.providerUsed,
+            sourceUsed: cachedEntry.sourceUsed || resolvedSource,
+            versionName: resolvedVersion,
+            requestedArch: params.arch,
+            actualArch: expectedArch,
+            isSplitArchive,
+            fallbackToArmv7: Boolean(result.fallbackToArmv7),
             fromCache: false,
             expiresAt: cachedEntry.expiresAt,
             includesObb: cachedEntry.includesObb,

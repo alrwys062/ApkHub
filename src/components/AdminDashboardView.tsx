@@ -24,7 +24,7 @@ interface AdminDashboardViewProps {
   setToken: (token: string | null) => void;
 }
 
-type AdminTab = 'providers' | 'blocklist' | 'proxies-cache' | 'logs' | 'reports';
+type AdminTab = 'providers' | 'blocklist' | 'proxies-cache' | 'downloads' | 'logs' | 'reports';
 
 export function AdminDashboardView({ lang, token, setToken }: AdminDashboardViewProps) {
   const isAr = lang === 'ar';
@@ -279,6 +279,15 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
     void fetchDashboard();
   };
 
+  const handleClearDownloadLogs = async () => {
+    if (!token) return;
+    await fetch('/api/admin/download-logs', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    void fetchDashboard();
+  };
+
   const handleResolveReport = async (id: string, packageId?: string) => {
     if (!token) return;
     if (packageId) {
@@ -455,6 +464,7 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
             { id: 'providers', label: isAr ? 'المصادر (Providers)' : 'Providers', icon: Server },
             { id: 'blocklist', label: isAr ? 'قائمة الحظر' : 'Blocklist', icon: Ban },
             { id: 'proxies-cache', label: isAr ? 'البروكسي والكاش' : 'Proxy & Cache', icon: Database },
+            { id: 'downloads', label: isAr ? 'سجل التحميلات' : 'Download Logs', icon: Download },
             { id: 'logs', label: isAr ? 'سجل الأخطاء' : 'Error Logs', icon: Shield },
             { id: 'reports', label: isAr ? 'بلاغات DMCA' : 'Reports & DMCA', icon: Trash2 },
           ] as const
@@ -688,6 +698,59 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {dashboard && activeTab === 'downloads' && (
+        <div className="apk-surface-card rounded-3xl p-6">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <h3 className="text-base font-bold text-white">
+              {isAr ? 'سجل التحميلات النهائي' : 'Download History & Final Filenames'}
+            </h3>
+            <button
+              type="button"
+              onClick={() => void handleClearDownloadLogs()}
+              className="rounded-lg border border-violet-400/25 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:bg-violet-500/20"
+            >
+              {isAr ? 'مسح السجل' : 'Clear History'}
+            </button>
+          </div>
+          {!dashboard.downloadLogs || dashboard.downloadLogs.length === 0 ? (
+            <p className="text-sm text-slate-400">
+              {isAr ? 'لا توجد تحميلات مسجلة بعد.' : 'No downloads recorded yet.'}
+            </p>
+          ) : (
+            <div className="max-h-96 space-y-2 overflow-y-auto">
+              {dashboard.downloadLogs.map((dl) => (
+                <div
+                  key={dl.id}
+                  className="rounded-xl border border-violet-400/15 bg-[#0f0b27] p-3 text-xs select-text"
+                  style={{ userSelect: 'text' }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono font-bold text-emerald-300" dir="ltr">
+                      {dl.filename}
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                      {dl.format} · {formatBytes(dl.sizeBytes)} · {new Date(dl.timestamp).toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-300">
+                    <span>{dl.appTitle}</span>
+                    <span className="font-mono text-slate-400" dir="ltr">
+                      ({dl.packageId})
+                    </span>
+                    <span className="font-mono text-blue-300" dir="ltr">
+                      arch: {dl.requestedArch} → {dl.actualArch}
+                    </span>
+                    <span className="font-mono text-violet-300" dir="ltr">
+                      source: {dl.sourceUsed} {dl.fromCache ? '(cache)' : ''}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
