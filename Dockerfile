@@ -39,7 +39,7 @@ COPY package*.json ./
 RUN npm install --legacy-peer-deps
 
 COPY . .
-RUN --legacy-peer-deps
+RUN npm run build
 # Ensure runtime cache and data directories exist
 RUN mkdir -p /app/server/cache /app/server/data /app/server/tmp
 
