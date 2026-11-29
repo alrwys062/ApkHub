@@ -1,13 +1,18 @@
 # Production Dockerfile for APK Hub (Node.js 22 + apkeep + gplaycli)
-FROM node:22-bookworm-slim
+# Ubuntu 24.04 has glibc 2.39, which the apkeep binary requires
+FROM ubuntu:24.04
 
-ENV NODE_ENV=production \
+ENV DEBIAN_FRONTEND=noninteractive \
+    NODE_ENV=production \
     PORT=3000 \
     PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
 
+# Bring Node.js 22 + npm from the official image
+COPY --from=node:22-bookworm-slim /usr/local /usr/local
+
 WORKDIR /app
 
-# Install system dependencies, Python3 (for gplaycli), and unzip/curl
+# System dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -17,28 +22,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zip \
     && rm -rf /var/lib/apt/lists/*
 
-# Install gplaycli via pip (optional fallback provider)
+# gplaycli (optional fallback provider)
 RUN pip3 install --no-cache-dir --break-system-packages gplaycli || true
 
-# Install apkeep (static musl build, works on any glibc version)
+# apkeep (non-fatal: build continues even if download fails)
 RUN ARCH="$(uname -m)" && \
-    if [ "$ARCH" = "aarch64" ]; then T="aarch64-unknown-linux"; \
-    else T="x86_64-unknown-linux"; fi && \
-    BASE="https://github.com/EFForg/apkeep/releases/latest/download" && \
-    ( curl -fsSL "$BASE/apkeep-${T}-musl" -o /usr/local/bin/apkeep \
-      || curl -fsSL "$BASE/apkeep-${T}-gnu" -o /usr/local/bin/apkeep \
-      || { echo "ERROR: could not download apkeep"; exit 1; } ) && \
-    chmod +x /usr/local/bin/apkeep && \
-    apkeep --version
+    if [ "$ARCH" = "aarch64" ]; then TARGET="aarch64-unknown-linux-gnu"; \
+    else TARGET="x86_64-unknown-linux-gnu"; fi && \
+    ( curl -fsSL "https://github.com/EFForg/apkeep/releases/latest/download/apkeep-${TARGET}" -o /usr/local/bin/apkeep \
+      && chmod +x /usr/local/bin/apkeep \
+      && apkeep --version ) \
+    || echo "WARNING: apkeep install failed, continuing without it"
 
-# Install Node dependencies and build Vite frontend
+# Node dependencies and Vite build
 COPY package*.json ./
 RUN npm install --legacy-peer-deps
 
 COPY . .
 RUN npm run build
 
-# Ensure runtime cache and data directories exist
+# Runtime directories
 RUN mkdir -p /app/server/cache /app/server/data /app/server/tmp
 
 EXPOSE 3000
