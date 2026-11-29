@@ -2,7 +2,8 @@
 FROM node:22-bookworm-slim
 
 ENV NODE_ENV=production \
-    PORT=3000
+    PORT=3000 \
+    PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
 
 WORKDIR /app
 
@@ -16,23 +17,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zip \
     && rm -rf /var/lib/apt/lists/*
 
-# Install gplaycli via pip
+# Install gplaycli via pip (optional fallback provider)
 RUN pip3 install --no-cache-dir --break-system-packages gplaycli || true
 
-# Install apkeep prebuilt binary from EFForg/apkeep releases (supports x86_64 and aarch64)
+# Install apkeep prebuilt binary (direct download, no GitHub API)
 RUN ARCH="$(uname -m)" && \
-    if [ "$ARCH" = "x86_64" ]; then TARGET="x86_64-unknown-linux-gnu"; \
-    elif [ "$ARCH" = "aarch64" ]; then TARGET="aarch64-unknown-linux-gnu"; \
+    if [ "$ARCH" = "aarch64" ]; then TARGET="aarch64-unknown-linux-gnu"; \
     else TARGET="x86_64-unknown-linux-gnu"; fi && \
-    LATEST_URL="$(curl -fsSL https://api.github.com/repos/EFForg/apkeep/releases/latest \
-      | grep -Eo "https://[^\"]+${TARGET}[^\"]*\\.tar\\.gz" | head -n 1 || true)" && \
-    if [ -n "$LATEST_URL" ]; then \
-      curl -fsSL "$LATEST_URL" -o /tmp/apkeep.tar.gz && \
-      tar -xzf /tmp/apkeep.tar.gz -C /tmp && \
-      find /tmp -type f -name apkeep -exec mv {} /usr/local/bin/apkeep \; && \
-      chmod +x /usr/local/bin/apkeep && \
-      rm -rf /tmp/apkeep*; \
-    fi
+    BASE="https://github.com/EFForg/apkeep/releases/latest/download" && \
+    ( curl -fsSL "$BASE/apkeep-${TARGET}" -o /usr/local/bin/apkeep \
+      || curl -fsSL "$BASE/apkeep-$(echo "$TARGET" | sed 's/gnu/musl/')" -o /usr/local/bin/apkeep \
+      || { echo "ERROR: could not download apkeep"; exit 1; } ) && \
+    chmod +x /usr/local/bin/apkeep && \
+    apkeep --version
 
 # Install Node dependencies and build Vite frontend
 COPY package*.json ./
@@ -40,6 +37,7 @@ RUN npm install --legacy-peer-deps
 
 COPY . .
 RUN npm run build
+
 # Ensure runtime cache and data directories exist
 RUN mkdir -p /app/server/cache /app/server/data /app/server/tmp
 
