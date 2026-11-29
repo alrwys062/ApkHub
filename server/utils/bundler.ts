@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
+import type { ArchType } from '../../shared/types.ts';
 
 export interface BundledOutput {
   filePath: string;
@@ -8,6 +9,13 @@ export interface BundledOutput {
   format: string;
   includesObb: boolean;
   splitCount: number;
+}
+
+export interface ArchVerificationResult {
+  valid: boolean;
+  foundAbis: string[];
+  noNativeLib: boolean;
+  reason?: string;
 }
 
 /**
@@ -105,6 +113,100 @@ export async function finalizeDownloadedArtifacts(params: {
     includesObb: obbFiles.length > 0,
     splitCount: apkFiles.length,
   };
+}
+
+function collectAbisFromZip(zip: JSZip, abis: Set<string>): void {
+  for (const entryName of Object.keys(zip.files)) {
+    const entry = zip.files[entryName];
+    if (entry.dir) continue;
+    // Match lib/<abi>/<file>.so or lib/<abi>/...
+    const match = entryName.match(/^lib\/([^/]+)\/.+$/);
+    if (match?.[1]) {
+      abis.add(match[1]);
+    }
+  }
+}
+
+/**
+ * Verifies that an APK or bundled XAPK/APKS archive contains native libraries for `requestedArch`
+ * inside `lib/`, OR has no `lib/` directory at all (pure Java/Kotlin app without native code).
+ */
+export async function verifyArchiveArchitecture(
+  filePath: string,
+  requestedArch: ArchType,
+): Promise<ArchVerificationResult> {
+  try {
+    const fileBuf = fs.readFileSync(filePath);
+    const outerZip = await JSZip.loadAsync(fileBuf);
+    const foundAbis = new Set<string>();
+
+    // Inspect root lib/ entries (standard .apk)
+    collectAbisFromZip(outerZip, foundAbis);
+
+    // Inspect inner .apk entries (for .xapk / .apks split bundles)
+    const innerApkNames = Object.keys(outerZip.files).filter(
+      (name) => !outerZip.files[name].dir && name.toLowerCase().endsWith('.apk'),
+    );
+
+    for (const innerName of innerApkNames) {
+      try {
+        const innerBuf = await outerZip.files[innerName].async('nodebuffer');
+        const innerZip = await JSZip.loadAsync(innerBuf);
+        collectAbisFromZip(innerZip, foundAbis);
+      } catch {
+        // Ignore non-zip inner entry if corrupted, outer check still applies
+      }
+    }
+
+    if (foundAbis.size === 0) {
+      return {
+        valid: true,
+        foundAbis: [],
+        noNativeLib: true,
+      };
+    }
+
+    const abiList = Array.from(foundAbis);
+    if (foundAbis.has(requestedArch)) {
+      return {
+        valid: true,
+        foundAbis: abiList,
+        noNativeLib: false,
+      };
+    }
+
+    return {
+      valid: false,
+      foundAbis: abiList,
+      noNativeLib: false,
+      reason: `Architecture mismatch in lib/: requested ${requestedArch}, found [${abiList.join(', ')}]`,
+    };
+  } catch (err) {
+    return {
+      valid: false,
+      foundAbis: [],
+      noNativeLib: false,
+      reason: `Invalid or unreadable ZIP/APK archive: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export function summarizeSingleLineError(raw: string): string {
+  const cleaned = raw.replace(/\r/g, '').trim();
+  if (!cleaned) return 'Unknown error';
+  const lines = cleaned
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // If Python Traceback or multi-line error, pick the final concise exception/message line
+  const isTraceback = lines.some((l) => l.startsWith('Traceback (most recent call last):'));
+  let summary = isTraceback ? lines[lines.length - 1] : lines.find((l) => !l.startsWith('Command failed:')) || lines[lines.length - 1];
+
+  if (summary.length > 220) {
+    summary = `${summary.slice(0, 217)}...`;
+  }
+  return summary;
 }
 
 function walkFiles(dir: string): string[] {

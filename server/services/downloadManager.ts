@@ -6,6 +6,7 @@ import type { ArchType, DownloadJobEvent, PackageFormat } from '../../shared/typ
 import { appendLog, getStore, saveStore } from '../utils/store.ts';
 import { findValidCacheEntry, storeInCache } from '../utils/cache.ts';
 import { PROVIDERS_MAP } from '../providers/registry.ts';
+import { summarizeSingleLineError, verifyArchiveArchitecture } from '../utils/bundler.ts';
 import { resolveConfinedPath, resolveProxyUrlForCountry } from '../utils/validation.ts';
 
 const TMP_BASE_DIR = path.resolve(process.cwd(), 'server', 'tmp');
@@ -215,6 +216,19 @@ async function runPipeline(
       }
 
       if (result.success && result.filePath && result.filename) {
+        const archCheck = await verifyArchiveArchitecture(result.filePath, params.arch);
+        if (!archCheck.valid) {
+          const mismatchReason = `[ARCH MISMATCH] ${provider.name}: ${archCheck.reason}`;
+          providerErrors.push(mismatchReason);
+          appendLog({
+            level: 'warn',
+            source: `provider:${provider.id}`,
+            packageId: params.packageId,
+            message: mismatchReason,
+          });
+          continue;
+        }
+
         emitJobEvent(jobId, {
           jobId,
           packageId: params.packageId,
@@ -269,7 +283,7 @@ async function runPipeline(
         return;
       }
 
-      const rawErr = result.error || 'Unknown provider failure';
+      const rawErr = summarizeSingleLineError(result.error || 'Unknown provider failure');
       const categoryTag = timedOut ? '[TIMEOUT 30s]' : '[FAILED]';
       const formattedReason = `${categoryTag} ${provider.name}: ${rawErr}`;
       providerErrors.push(formattedReason);

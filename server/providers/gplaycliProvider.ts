@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { ApkProvider, ProviderDownloadContext, ProviderDownloadResult } from './types.ts';
-import { finalizeDownloadedArtifacts } from '../utils/bundler.ts';
+import { finalizeDownloadedArtifacts, summarizeSingleLineError } from '../utils/bundler.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -27,7 +27,7 @@ export const gplaycliProvider: ApkProvider = {
     if (!installed) {
       return {
         success: false,
-        error: 'gplaycli binary is not installed in this runtime (available in Docker image).',
+        error: 'Binary "gplaycli" is not installed in this runtime.',
       };
     }
 
@@ -76,9 +76,11 @@ export const gplaycliProvider: ApkProvider = {
         splitCount: bundled.splitCount,
       };
     } catch (err) {
+      const execErr = err as { stderr?: string; stdout?: string; message?: string };
+      const raw = execErr.stderr?.trim() || execErr.stdout?.trim() || execErr.message || String(err);
       return {
         success: false,
-        error: err instanceof Error ? err.message : 'gplaycli execution failed.',
+        error: summarizeSingleLineError(raw),
       };
     }
   },

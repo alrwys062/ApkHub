@@ -46,11 +46,11 @@ const DEFAULT_PROVIDERS: ProviderConfig[] = [
   {
     id: 'apkeep',
     name: 'apkeep',
-    descriptionAr: 'أداة Rust عالية السرعة (المصدر الافتراضي APKPure ثم AppGallery و F-Droid و Google Play)',
-    descriptionEn: 'Fast Rust downloader (defaults to APKPure, then AppGallery, F-Droid & Google Play)',
+    descriptionAr: 'أداة Rust عالية السرعة (المصدر الافتراضي APKPure ثم F-Droid كخيار أخير)',
+    descriptionEn: 'Fast Rust downloader (APKPure default, then F-Droid as last fallback)',
     enabled: true,
     priority: 1,
-    sourcesLabel: 'APKPure (Default) · AppGallery · F-Droid · Google Play',
+    sourcesLabel: 'APKPure (Default) · F-Droid (Last)',
   },
   {
     id: 'gplayapi',
@@ -64,20 +64,20 @@ const DEFAULT_PROVIDERS: ProviderConfig[] = [
   {
     id: 'gplaycli',
     name: 'gplaycli',
-    descriptionAr: 'عميل Python احتياطي لتحميل حزم Google Play عبر سطر الأوامر',
-    descriptionEn: 'Python CLI fallback provider for Google Play package retrieval',
+    descriptionAr: 'عميل Python احتياطي (خيار أخير) لتحميل حزم Google Play عبر سطر الأوامر',
+    descriptionEn: 'Python CLI fallback provider (last resort) for Google Play package retrieval',
     enabled: true,
     priority: 3,
-    sourcesLabel: 'Google Play CLI',
+    sourcesLabel: 'Google Play CLI (Last Option)',
   },
   {
     id: 'aurora-dispenser',
     name: 'Aurora Dispenser & Public Repo',
-    descriptionAr: 'توليد جلسة Aurora مجهولة + التحقق من مستودعات F-Droid المباشرة',
-    descriptionEn: 'Aurora Store anonymous token dispenser & direct F-Droid verified repo fallback',
+    descriptionAr: 'خيار أخير: جلسة Aurora مجهولة + التحقق من مستودع F-Droid الرسمي',
+    descriptionEn: 'Last option: Aurora Store anonymous token dispenser & direct F-Droid verified repo',
     enabled: true,
     priority: 4,
-    sourcesLabel: 'Aurora Dispenser · F-Droid Repo',
+    sourcesLabel: 'Aurora Dispenser · F-Droid (Last Option)',
   },
 ];
 
@@ -136,7 +136,12 @@ function loadStoreFromDisk(): StoreSchema {
       adminSessions: validSessions,
       providers:
         Array.isArray(parsed.providers) && parsed.providers.length > 0
-          ? parsed.providers
+          ? DEFAULT_PROVIDERS.map((def) => {
+              const saved = parsed.providers?.find((p) => p.id === def.id);
+              return saved
+                ? { ...def, enabled: saved.enabled, priority: saved.priority }
+                : { ...def };
+            })
           : defaults.providers,
       blockedPackages: Array.isArray(parsed.blockedPackages) ? parsed.blockedPackages : [],
       stats: { ...defaults.stats, ...(parsed.stats || {}) },

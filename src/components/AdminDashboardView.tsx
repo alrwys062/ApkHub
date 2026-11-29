@@ -2,7 +2,10 @@ import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   Ban,
+  Check,
+  Copy,
   Database,
+  Download,
   Lock,
   LogOut,
   RefreshCw,
@@ -10,7 +13,7 @@ import {
   Shield,
   Trash2,
 } from 'lucide-react';
-import type { AdminDashboardData } from '../../shared/types';
+import type { AdminDashboardData, ErrorLogEntry } from '../../shared/types';
 import { SUPPORTED_COUNTRIES } from '../../shared/deviceProfiles';
 import type { Lang } from '../i18n/translations';
 import { formatBytes } from '../utils/packageParser';
@@ -42,6 +45,64 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
   const [countryProxies, setCountryProxies] = useState<Record<string, string>>({});
   const [ttlHours, setTtlHours] = useState(24);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const formatSingleLog = (log: ErrorLogEntry) => {
+    const pkgPart = log.packageId ? ` | Package: ${log.packageId}` : '';
+    return `[${log.level.toUpperCase()}] ${log.source}${pkgPart} | ${new Date(log.timestamp).toLocaleString()}\n${log.message}`;
+  };
+
+  const copyTextWithFallback = async (text: string, key: string) => {
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (!copied) {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.top = '-9999px';
+      textarea.style.left = '-9999px';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      try {
+        copied = document.execCommand('copy');
+      } catch {
+        copied = false;
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
+
+    if (copied) {
+      setCopiedKey(key);
+      setFeedbackMsg(isAr ? 'تم النسخ' : 'Copied');
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 2000);
+    }
+  };
+
+  const handleDownloadLogsTxt = (logs: ErrorLogEntry[]) => {
+    const content = logs.map((l) => formatSingleLog(l)).join('\n\n----------------------------------------\n\n');
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `apk-hub-error-logs-${new Date().toISOString().slice(0, 10)}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
 
   const fetchAdminStatus = useCallback(async () => {
     setStatusLoading(true);
@@ -632,17 +693,58 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
 
       {dashboard && activeTab === 'logs' && (
         <div className="apk-surface-card rounded-3xl p-6">
-          <div className="mb-4 flex items-center justify-between">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <h3 className="text-base font-bold text-white">
               {isAr ? 'سجل الأخطاء والمحاولات' : 'Provider & System Error Logs'}
             </h3>
-            <button
-              type="button"
-              onClick={() => void handleClearLogs()}
-              className="rounded-lg border border-violet-400/25 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:bg-violet-500/20"
-            >
-              {isAr ? 'مسح السجل' : 'Clear Logs'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {dashboard.errorLogs.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allText = dashboard.errorLogs
+                        .map((l) => formatSingleLog(l))
+                        .join('\n\n----------------------------------------\n\n');
+                      void copyTextWithFallback(allText, '__ALL__');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/25 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-violet-500/20"
+                  >
+                    {copiedKey === '__ALL__' ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {copiedKey === '__ALL__'
+                        ? isAr
+                          ? 'تم النسخ'
+                          : 'Copied'
+                        : isAr
+                          ? 'نسخ الكل'
+                          : 'Copy All'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadLogsTxt(dashboard.errorLogs)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/25 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-violet-500/20"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>{isAr ? 'تحميل كملف txt' : 'Download .txt'}</span>
+                  </button>
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleClearLogs()}
+                className="rounded-lg border border-violet-400/25 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:bg-violet-500/20"
+              >
+                {isAr ? 'مسح السجل' : 'Clear Logs'}
+              </button>
+            </div>
           </div>
           {dashboard.errorLogs.length === 0 ? (
             <p className="text-sm text-slate-400">{isAr ? 'السجل فارغ.' : 'No error logs recorded.'}</p>
@@ -651,15 +753,42 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
               {dashboard.errorLogs.map((log) => (
                 <div
                   key={log.id}
-                  className="rounded-xl border border-violet-400/15 bg-[#0f0b27] p-3 text-xs"
+                  className="rounded-xl border border-violet-400/15 bg-[#0f0b27] p-3 text-xs select-text"
+                  style={{ userSelect: 'text' }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-400">
-                    <span>
+                    <span className="select-text" style={{ userSelect: 'text' }}>
                       [{log.level.toUpperCase()}] {log.source} {log.packageId ? `· ${log.packageId}` : ''}
                     </span>
-                    <span>{new Date(log.timestamp).toLocaleString()}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="select-text" style={{ userSelect: 'text' }}>
+                        {new Date(log.timestamp).toLocaleString()}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void copyTextWithFallback(formatSingleLog(log), log.id)}
+                        className="inline-flex items-center gap-1 rounded-md border border-violet-400/25 px-2 py-1 text-[11px] font-semibold text-slate-200 hover:bg-violet-500/20"
+                      >
+                        {copiedKey === log.id ? (
+                          <Check className="h-3 w-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        <span>
+                          {copiedKey === log.id
+                            ? isAr
+                              ? 'تم النسخ'
+                              : 'Copied'
+                            : isAr
+                              ? 'نسخ'
+                              : 'Copy'}
+                        </span>
+                      </button>
+                    </div>
                   </div>
-                  <p className="mt-1 text-slate-200">{log.message}</p>
+                  <p className="mt-1.5 text-slate-200 select-text" style={{ userSelect: 'text' }}>
+                    {log.message}
+                  </p>
                 </div>
               ))}
             </div>
