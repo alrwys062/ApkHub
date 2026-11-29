@@ -1,9 +1,28 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
+import AdmZip from 'adm-zip';
 import JSZip from 'jszip';
-import type { ArchType } from '../../shared/types.ts';
+import type { ArchType, FileAnalysisMetadata } from '../../shared/types.ts';
 import { buildDownloadFilename, sanitizeVersionForFilename } from '../../shared/filename.ts';
+
+const require = createRequire(import.meta.url);
+const AppInfoParser = require('app-info-parser') as new (file: string) => {
+  parse(): Promise<{
+    package?: string;
+    versionName?: string;
+    versionCode?: number | string;
+    usesSdk?: {
+      minSdkVersion?: number | string;
+      targetSdkVersion?: number | string;
+    };
+    application?: {
+      label?: string | string[];
+    };
+  }>;
+};
 
 export interface BundledOutput {
   filePath: string;
@@ -11,6 +30,12 @@ export interface BundledOutput {
   format: string;
   extension: 'apk' | 'xapk';
   versionName: string | null;
+  fileAppName: string | null;
+  filePackageName: string | null;
+  versionCode: string | null;
+  minSdk: number | null;
+  targetSdk: number | null;
+  libArchs: string[];
   isSplitArchive: boolean;
   includesObb: boolean;
   splitCount: number;
@@ -23,7 +48,13 @@ export interface ArchiveInspectionResult {
   splitCount: number;
   includesObb: boolean;
   hasManifestJson: boolean;
+  filePackageName: string | null;
+  fileAppName: string | null;
   versionName: string | null;
+  versionCode: string | null;
+  minSdk: number | null;
+  targetSdk: number | null;
+  libArchs: string[];
 }
 
 export interface ArchVerificationResult {
@@ -35,10 +66,9 @@ export interface ArchVerificationResult {
 
 /**
  * Inspects files produced by a provider in `workDir`.
- * - If a single `.apk` exists (and no OBBs), returns it directly.
- * - If a `.xapk` or `.apks` already exists, returns it directly.
- * - If multiple `.apk` splits or `.obb` files exist, bundles them cleanly into a standard `.xapk`
- *   archive with `manifest.json` so Split APKs and game OBBs ship as a single downloadable file.
+ * Uses lightweight central-directory inspection (`adm-zip` + `app-info-parser`) to determine
+ * actual format (`.apk` vs `.xapk`), extract `package`, `versionName`, `versionCode`, `minSdk`,
+ * `targetSdk`, app label, and `lib/` architectures, and builds the standardized APKHub filename.
  */
 export async function finalizeDownloadedArtifacts(params: {
   packageId: string;
@@ -57,7 +87,9 @@ export async function finalizeDownloadedArtifacts(params: {
   let includesObbHint = false;
   let splitCountHint = 1;
 
-  const xapkFile = entries.find((f) => f.toLowerCase().endsWith('.xapk') || f.toLowerCase().endsWith('.apks'));
+  const xapkFile = entries.find(
+    (f) => f.toLowerCase().endsWith('.xapk') || f.toLowerCase().endsWith('.apks'),
+  );
   if (xapkFile) {
     producedPath = xapkFile;
   } else {
@@ -66,10 +98,7 @@ export async function finalizeDownloadedArtifacts(params: {
 
     if (apkFiles.length === 0) return null;
 
-    if (apkFiles.length === 1 && obbFiles.length === 0 && params.preferredFormat === 'apk') {
-      producedPath = apkFiles[0];
-    } else if (apkFiles.length === 1 && obbFiles.length === 0 && params.preferredFormat === 'xapk') {
-      // Even when user preferred xapk, inspect first: a single standalone APK stays .apk unless it already is an XAPK zip
+    if (apkFiles.length === 1 && obbFiles.length === 0) {
       producedPath = apkFiles[0];
     } else {
       // Bundle Split APKs and/or OBB files into a single standard .xapk archive
@@ -122,7 +151,7 @@ export async function finalizeDownloadedArtifacts(params: {
     }
   }
 
-  // Always inspect actual archive ZIP contents to determine real format (.xapk vs .apk) & versionName
+  // Always inspect actual archive ZIP contents using AdmZip + app-info-parser
   const inspected = await inspectArchiveContents(producedPath);
   const actualExt = inspected.extension;
   const targetDiskPath = path.join(workDir, `${packageId}.${actualExt}`);
@@ -137,9 +166,10 @@ export async function finalizeDownloadedArtifacts(params: {
     sanitizeVersionForFilename(params.reportedVersion) ||
     null;
 
+  const fileAppName = inspected.fileAppName || null;
   const finalFilename = buildDownloadFilename({
-    appTitle,
-    packageId,
+    appTitle: fileAppName || appTitle,
+    packageId: inspected.filePackageName || packageId,
     versionName,
     extension: actualExt,
   });
@@ -150,6 +180,12 @@ export async function finalizeDownloadedArtifacts(params: {
     format: inspected.format,
     extension: actualExt,
     versionName,
+    fileAppName,
+    filePackageName: inspected.filePackageName,
+    versionCode: inspected.versionCode,
+    minSdk: inspected.minSdk,
+    targetSdk: inspected.targetSdk,
+    libArchs: inspected.libArchs,
     isSplitArchive: inspected.isXapk,
     includesObb: inspected.includesObb || includesObbHint,
     splitCount: Math.max(inspected.splitCount, splitCountHint),
@@ -174,18 +210,37 @@ function readUtf16StringLength(buf: Buffer, pos: number): { len: number; bytesRe
   return { len: ((first & 0x7fff) << 16) | second, bytesRead: 4 };
 }
 
+interface BinaryManifestFields {
+  packageName: string | null;
+  versionName: string | null;
+  versionCode: string | null;
+  minSdk: number | null;
+  targetSdk: number | null;
+  appLabel: string | null;
+}
+
 /**
- * Pure-Node Android Binary XML (AXML) parser to extract `android:versionName` from `AndroidManifest.xml`.
+ * Pure-Node Android Binary XML (AXML) parser fallback when resources.arsc is absent or app-info-parser cannot parse.
  */
-export function extractVersionFromBinaryManifest(xmlBuf: Buffer): string | null {
+export function extractManifestFieldsFromBinaryXml(xmlBuf: Buffer): BinaryManifestFields {
+  const empty: BinaryManifestFields = {
+    packageName: null,
+    versionName: null,
+    versionCode: null,
+    minSdk: null,
+    targetSdk: null,
+    appLabel: null,
+  };
+
   try {
-    if (xmlBuf.length < 16) return null;
+    if (xmlBuf.length < 16) return empty;
     const rootType = xmlBuf.readUInt16LE(0);
-    if (rootType !== 0x0003) return null; // RES_XML_TYPE
+    if (rootType !== 0x0003) return empty;
     const rootHeaderSize = xmlBuf.readUInt16LE(2);
 
     let offset = rootHeaderSize;
     const stringPool: string[] = [];
+    const result: BinaryManifestFields = { ...empty };
 
     while (offset + 8 <= xmlBuf.length) {
       const chunkType = xmlBuf.readUInt16LE(offset);
@@ -194,7 +249,6 @@ export function extractVersionFromBinaryManifest(xmlBuf: Buffer): string | null 
       if (chunkSize < 8 || offset + chunkSize > xmlBuf.length) break;
 
       if (chunkType === 0x0001 && headerSize >= 28) {
-        // RES_STRING_POOL_TYPE
         const stringCount = xmlBuf.readUInt32LE(offset + 8);
         const flags = xmlBuf.readUInt32LE(offset + 16);
         const stringsStart = xmlBuf.readUInt32LE(offset + 20);
@@ -227,7 +281,6 @@ export function extractVersionFromBinaryManifest(xmlBuf: Buffer): string | null 
           }
         }
       } else if (chunkType === 0x0102 && offset + 36 <= xmlBuf.length) {
-        // RES_XML_START_ELEMENT_TYPE
         const extBase = offset + 16;
         const nameIdx = xmlBuf.readInt32LE(extBase + 4);
         const attrStart = xmlBuf.readUInt16LE(extBase + 8);
@@ -235,7 +288,7 @@ export function extractVersionFromBinaryManifest(xmlBuf: Buffer): string | null 
         const attrCount = xmlBuf.readUInt16LE(extBase + 12);
 
         const elemName = nameIdx >= 0 && nameIdx < stringPool.length ? stringPool[nameIdx] : '';
-        if (elemName === 'manifest' && attrSize >= 20) {
+        if (attrSize >= 20 && (elemName === 'manifest' || elemName === 'uses-sdk' || elemName === 'application')) {
           for (let i = 0; i < attrCount; i += 1) {
             const attrPos = extBase + attrStart + i * attrSize;
             if (attrPos + 20 > offset + chunkSize) break;
@@ -246,12 +299,42 @@ export function extractVersionFromBinaryManifest(xmlBuf: Buffer): string | null 
 
             const attrName =
               attrNameIdx >= 0 && attrNameIdx < stringPool.length ? stringPool[attrNameIdx] : '';
-            if (attrName === 'versionName') {
+
+            const readStr = () => {
               if (rawValueIdx >= 0 && rawValueIdx < stringPool.length) {
                 return stringPool[rawValueIdx] || null;
               }
               if (dataType === 0x03 && dataVal >= 0 && dataVal < stringPool.length) {
                 return stringPool[dataVal] || null;
+              }
+              return null;
+            };
+
+            const readInt = () => {
+              if (dataType === 0x10 || dataType === 0x11) {
+                return dataVal;
+              }
+              const s = readStr();
+              if (s && /^\d+$/.test(s)) return Number(s);
+              return null;
+            };
+
+            if (elemName === 'manifest') {
+              if (attrName === 'package') result.packageName = readStr();
+              if (attrName === 'versionName') result.versionName = readStr();
+              if (attrName === 'versionCode') {
+                const vc = readInt();
+                if (vc !== null) result.versionCode = String(vc);
+              }
+            } else if (elemName === 'uses-sdk') {
+              if (attrName === 'minSdkVersion') result.minSdk = readInt();
+              if (attrName === 'targetSdkVersion') result.targetSdk = readInt();
+            } else if (elemName === 'application') {
+              if (attrName === 'label') {
+                const lbl = readStr();
+                if (lbl && !lbl.startsWith('resourceId:') && !lbl.startsWith('@')) {
+                  result.appLabel = lbl;
+                }
               }
             }
           }
@@ -261,28 +344,115 @@ export function extractVersionFromBinaryManifest(xmlBuf: Buffer): string | null 
       offset += chunkSize;
     }
 
-    return null;
+    return result;
   } catch {
+    return empty;
+  }
+}
+
+export function extractVersionFromBinaryManifest(xmlBuf: Buffer): string | null {
+  return extractManifestFieldsFromBinaryXml(xmlBuf).versionName;
+}
+
+function normalizeParsedAppLabel(label: unknown): string | null {
+  const candidate = Array.isArray(label) ? label.find((v) => typeof v === 'string' && v.trim()) : label;
+  if (typeof candidate !== 'string') return null;
+  const trimmed = candidate.trim();
+  if (!trimmed || /^resourceId:/i.test(trimmed) || /^@\d+/.test(trimmed)) {
     return null;
+  }
+  return trimmed;
+}
+
+function toOptionalSdkInt(val: unknown): number | null {
+  const n = Number(val);
+  return Number.isInteger(n) && n > 0 && n <= 60 ? n : null;
+}
+
+async function parseSingleApkWithAppInfoParser(
+  apkPath: string,
+  zipForFallback?: AdmZip,
+): Promise<BinaryManifestFields> {
+  const fields: BinaryManifestFields = {
+    packageName: null,
+    versionName: null,
+    versionCode: null,
+    minSdk: null,
+    targetSdk: null,
+    appLabel: null,
+  };
+
+  try {
+    const parser = new AppInfoParser(apkPath);
+    const parsed = await parser.parse();
+    if (typeof parsed.package === 'string' && parsed.package.trim()) {
+      fields.packageName = parsed.package.trim();
+    }
+    if (typeof parsed.versionName === 'string' && parsed.versionName.trim()) {
+      fields.versionName = parsed.versionName.trim();
+    }
+    if (parsed.versionCode !== undefined && parsed.versionCode !== null) {
+      const vc = String(parsed.versionCode).trim();
+      if (vc) fields.versionCode = vc;
+    }
+    if (parsed.usesSdk) {
+      fields.minSdk = toOptionalSdkInt(parsed.usesSdk.minSdkVersion);
+      fields.targetSdk = toOptionalSdkInt(parsed.usesSdk.targetSdkVersion);
+    }
+    fields.appLabel = normalizeParsedAppLabel(parsed.application?.label);
+  } catch {
+    // Fallback below via binary AXML parser
+  }
+
+  if (
+    zipForFallback &&
+    (!fields.packageName ||
+      !fields.versionName ||
+      !fields.versionCode ||
+      fields.minSdk === null ||
+      fields.targetSdk === null ||
+      !fields.appLabel)
+  ) {
+    const manifestEntry = zipForFallback.getEntry('AndroidManifest.xml');
+    if (manifestEntry && !manifestEntry.isDirectory) {
+      const xmlBuf = manifestEntry.getData();
+      const axml = extractManifestFieldsFromBinaryXml(xmlBuf);
+      fields.packageName = fields.packageName || axml.packageName;
+      fields.versionName = fields.versionName || axml.versionName;
+      fields.versionCode = fields.versionCode || axml.versionCode;
+      fields.minSdk = fields.minSdk ?? axml.minSdk;
+      fields.targetSdk = fields.targetSdk ?? axml.targetSdk;
+      fields.appLabel = fields.appLabel || axml.appLabel;
+    }
+  }
+
+  return fields;
+}
+
+function collectAbisFromAdmZip(zip: AdmZip, abis: Set<string>): void {
+  for (const entry of zip.getEntries()) {
+    if (entry.isDirectory) continue;
+    const match = entry.entryName.match(/^lib\/([^/]+)\/.+$/);
+    if (match?.[1]) {
+      abis.add(match[1]);
+    }
   }
 }
 
 /**
- * Inspects a downloaded ZIP/APK/XAPK file on disk:
- * - If it contains `manifest.json` and multiple `.apk` files (or `.obb` expansions), it is XAPK.
- * - Extracts `versionName` from `manifest.json` or `AndroidManifest.xml` (root or base APK).
+ * Inspects a downloaded APK/XAPK archive using `adm-zip` (central directory only) and `app-info-parser`.
+ * Extracts package name, versionName, versionCode, minSdk, targetSdk, app name, lib/ ABIs, and XAPK status.
  */
 export async function inspectArchiveContents(filePath: string): Promise<ArchiveInspectionResult> {
   try {
-    const fileBuf = fs.readFileSync(filePath);
-    const outerZip = await JSZip.loadAsync(fileBuf);
-    const fileNames = Object.keys(outerZip.files).filter((n) => !outerZip.files[n].dir);
+    const zip = new AdmZip(filePath);
+    const entries = zip.getEntries().filter((e) => !e.isDirectory);
 
-    const manifestJsonKey = fileNames.find((n) => n.toLowerCase() === 'manifest.json');
-    const innerApks = fileNames.filter((n) => n.toLowerCase().endsWith('.apk'));
-    const obbFiles = fileNames.filter((n) => n.toLowerCase().endsWith('.obb'));
+    const manifestJsonEntry = entries.find((e) => e.entryName.toLowerCase() === 'manifest.json');
+    const innerApks = entries.filter((e) => e.entryName.toLowerCase().endsWith('.apk'));
+    const obbFiles = entries.filter((e) => e.entryName.toLowerCase().endsWith('.obb'));
 
-    const hasManifestJson = Boolean(manifestJsonKey);
+    const hasManifestJson = Boolean(manifestJsonEntry);
     const isXapk = hasManifestJson && (innerApks.length > 1 || obbFiles.length > 0);
     const extension: 'apk' | 'xapk' = isXapk ? 'xapk' : 'apk';
     const format: 'APK' | 'XAPK' | 'XAPK+OBB' = isXapk
@@ -291,50 +461,103 @@ export async function inspectArchiveContents(filePath: string): Promise<ArchiveI
         : 'XAPK'
       : 'APK';
 
-    let versionName: string | null = null;
+    const abis = new Set<string>();
+    collectAbisFromAdmZip(zip, abis);
 
-    if (manifestJsonKey) {
+    let filePackageName: string | null = null;
+    let fileAppName: string | null = null;
+    let versionName: string | null = null;
+    let versionCode: string | null = null;
+    let minSdk: number | null = null;
+    let targetSdk: number | null = null;
+
+    if (manifestJsonEntry) {
       try {
-        const rawJson = await outerZip.files[manifestJsonKey].async('string');
+        const rawJson = manifestJsonEntry.getData().toString('utf8');
         const parsed = JSON.parse(rawJson) as {
+          package_name?: unknown;
+          packageName?: unknown;
+          name?: unknown;
           version_name?: unknown;
           versionName?: unknown;
+          version_code?: unknown;
+          versionCode?: unknown;
+          min_sdk_version?: unknown;
+          target_sdk_version?: unknown;
         };
-        const candidate =
+
+        const pkg =
+          typeof parsed.package_name === 'string'
+            ? parsed.package_name
+            : typeof parsed.packageName === 'string'
+              ? parsed.packageName
+              : '';
+        if (pkg.trim()) filePackageName = pkg.trim();
+
+        if (typeof parsed.name === 'string' && parsed.name.trim()) {
+          fileAppName = parsed.name.trim();
+        }
+
+        const ver =
           typeof parsed.version_name === 'string'
             ? parsed.version_name
             : typeof parsed.versionName === 'string'
               ? parsed.versionName
               : '';
-        versionName = sanitizeVersionForFilename(candidate) || null;
+        versionName = sanitizeVersionForFilename(ver) || null;
+
+        const vc = parsed.version_code ?? parsed.versionCode;
+        if (vc !== undefined && vc !== null && String(vc).trim()) {
+          versionCode = String(vc).trim();
+        }
+
+        minSdk = toOptionalSdkInt(parsed.min_sdk_version);
+        targetSdk = toOptionalSdkInt(parsed.target_sdk_version);
       } catch {
         // ignore invalid manifest.json
       }
     }
 
-    if (!versionName) {
-      const rootManifestKey = fileNames.find((n) => n.toLowerCase() === 'androidmanifest.xml');
-      if (rootManifestKey) {
-        const xmlBuf = await outerZip.files[rootManifestKey].async('nodebuffer');
-        const parsedVer = extractVersionFromBinaryManifest(xmlBuf);
-        versionName = sanitizeVersionForFilename(parsedVer) || null;
-      }
-    }
-
-    if (!versionName && innerApks.length > 0) {
-      const baseName =
-        innerApks.find((n) => path.basename(n).toLowerCase() === 'base.apk') || innerApks[0];
+    const hasRootManifest = Boolean(zip.getEntry('AndroidManifest.xml'));
+    if (hasRootManifest) {
+      const apkFields = await parseSingleApkWithAppInfoParser(filePath, zip);
+      filePackageName = apkFields.packageName || filePackageName;
+      fileAppName = apkFields.appLabel || fileAppName;
+      versionName = sanitizeVersionForFilename(apkFields.versionName) || versionName;
+      versionCode = apkFields.versionCode || versionCode;
+      minSdk = apkFields.minSdk ?? minSdk;
+      targetSdk = apkFields.targetSdk ?? targetSdk;
+    } else if (innerApks.length > 0) {
+      // Inspect inner APKs cleanly via temp files (only extract base.apk for manifest + scan split APKs for lib/)
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apkhub-inspect-'));
       try {
-        const innerBuf = await outerZip.files[baseName].async('nodebuffer');
-        const innerZip = await JSZip.loadAsync(innerBuf);
-        const manifestEntry = innerZip.files['AndroidManifest.xml'];
-        if (manifestEntry && !manifestEntry.dir) {
-          const xmlBuf = await manifestEntry.async('nodebuffer');
-          const parsedVer = extractVersionFromBinaryManifest(xmlBuf);
-          versionName = sanitizeVersionForFilename(parsedVer) || null;
+        const baseEntry =
+          innerApks.find((e) => path.basename(e.entryName).toLowerCase() === 'base.apk') ||
+          innerApks[0];
+
+        for (const inner of innerApks) {
+          try {
+            const innerBuf = inner.getData();
+            const innerZip = new AdmZip(innerBuf);
+            collectAbisFromAdmZip(innerZip, abis);
+
+            if (inner.entryName === baseEntry.entryName) {
+              const tempBaseApk = path.join(tempDir, 'base.apk');
+              fs.writeFileSync(tempBaseApk, innerBuf);
+              const apkFields = await parseSingleApkWithAppInfoParser(tempBaseApk, innerZip);
+              filePackageName = apkFields.packageName || filePackageName;
+              fileAppName = apkFields.appLabel || fileAppName;
+              versionName = sanitizeVersionForFilename(apkFields.versionName) || versionName;
+              versionCode = apkFields.versionCode || versionCode;
+              minSdk = apkFields.minSdk ?? minSdk;
+              targetSdk = apkFields.targetSdk ?? targetSdk;
+            }
+          } catch {
+            // ignore corrupted inner split
+          }
         }
-      } catch {
-        // ignore unreadable inner APK
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
       }
     }
 
@@ -345,7 +568,13 @@ export async function inspectArchiveContents(filePath: string): Promise<ArchiveI
       splitCount: isXapk ? Math.max(innerApks.length, 1) : 1,
       includesObb: obbFiles.length > 0,
       hasManifestJson,
+      filePackageName,
+      fileAppName,
       versionName,
+      versionCode,
+      minSdk,
+      targetSdk,
+      libArchs: Array.from(abis).sort(),
     };
   } catch {
     const extLower = path.extname(filePath).toLowerCase();
@@ -357,9 +586,41 @@ export async function inspectArchiveContents(filePath: string): Promise<ArchiveI
       splitCount: 1,
       includesObb: false,
       hasManifestJson: false,
+      filePackageName: null,
+      fileAppName: null,
       versionName: null,
+      versionCode: null,
+      minSdk: null,
+      targetSdk: null,
+      libArchs: [],
     };
   }
+}
+
+export function buildFileAnalysisMetadata(params: {
+  inspected: ArchiveInspectionResult;
+  expectedPackageId: string;
+  expectedArch: ArchType;
+}): FileAnalysisMetadata {
+  const { inspected, expectedPackageId, expectedArch } = params;
+  const packageMatched = Boolean(
+    inspected.filePackageName &&
+      inspected.filePackageName.toLowerCase() === expectedPackageId.toLowerCase(),
+  );
+  const archMatched =
+    inspected.libArchs.length === 0 || inspected.libArchs.includes(expectedArch);
+
+  return {
+    filePackageName: inspected.filePackageName,
+    fileAppName: inspected.fileAppName,
+    versionName: inspected.versionName,
+    versionCode: inspected.versionCode,
+    minSdk: inspected.minSdk,
+    targetSdk: inspected.targetSdk,
+    libArchs: inspected.libArchs,
+    packageMatched,
+    archMatched,
+  };
 }
 
 /**
@@ -390,46 +651,30 @@ export function buildContentDisposition(filename: string): string {
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
 }
 
-function collectAbisFromZip(zip: JSZip, abis: Set<string>): void {
-  for (const entryName of Object.keys(zip.files)) {
-    const entry = zip.files[entryName];
-    if (entry.dir) continue;
-    // Match lib/<abi>/<file>.so or lib/<abi>/...
-    const match = entryName.match(/^lib\/([^/]+)\/.+$/);
-    if (match?.[1]) {
-      abis.add(match[1]);
-    }
-  }
-}
-
 /**
  * Verifies that an APK or bundled XAPK/APKS archive contains native libraries for `requestedArch`
  * inside `lib/`, OR has no `lib/` directory at all (pure Java/Kotlin app without native code).
+ * Uses `adm-zip` central-directory scanning to avoid decompressing heavy `.so`/`.dex` payloads.
  */
 export async function verifyArchiveArchitecture(
   filePath: string,
   requestedArch: ArchType,
 ): Promise<ArchVerificationResult> {
   try {
-    const fileBuf = fs.readFileSync(filePath);
-    const outerZip = await JSZip.loadAsync(fileBuf);
+    const zip = new AdmZip(filePath);
     const foundAbis = new Set<string>();
+    collectAbisFromAdmZip(zip, foundAbis);
 
-    // Inspect root lib/ entries (standard .apk)
-    collectAbisFromZip(outerZip, foundAbis);
+    const innerApkEntries = zip
+      .getEntries()
+      .filter((e) => !e.isDirectory && e.entryName.toLowerCase().endsWith('.apk'));
 
-    // Inspect inner .apk entries (for .xapk / .apks split bundles)
-    const innerApkNames = Object.keys(outerZip.files).filter(
-      (name) => !outerZip.files[name].dir && name.toLowerCase().endsWith('.apk'),
-    );
-
-    for (const innerName of innerApkNames) {
+    for (const innerEntry of innerApkEntries) {
       try {
-        const innerBuf = await outerZip.files[innerName].async('nodebuffer');
-        const innerZip = await JSZip.loadAsync(innerBuf);
-        collectAbisFromZip(innerZip, foundAbis);
+        const innerZip = new AdmZip(innerEntry.getData());
+        collectAbisFromAdmZip(innerZip, foundAbis);
       } catch {
-        // Ignore non-zip inner entry if corrupted, outer check still applies
+        // Ignore unreadable inner entry
       }
     }
 
@@ -441,7 +686,7 @@ export async function verifyArchiveArchitecture(
       };
     }
 
-    const abiList = Array.from(foundAbis);
+    const abiList = Array.from(foundAbis).sort();
     if (foundAbis.has(requestedArch)) {
       return {
         valid: true,
@@ -549,9 +794,8 @@ function extractCertSha256FromApkSigBlock(apkBuf: Buffer): string | null {
       const id = apkBuf.readUInt32LE(pos);
       if (id === 0x7109871a || id === 0xf05368c0) {
         const val = apkBuf.subarray(pos + 4, pos + pairLen);
-        // signers (len) -> first signer (len) -> signedData (len) -> digests (len) -> certificates (len) -> first cert (len)
         if (val.length < 16) continue;
-        let p = 4; // skip signers length
+        let p = 4;
         const signerLen = val.readUInt32LE(p);
         p += 4;
         if (p + signerLen > val.length) continue;
@@ -601,20 +845,24 @@ function extractCertSha256FromApkSigBlock(apkBuf: Buffer): string | null {
  */
 export async function extractApkSigningCertSha256(filePath: string): Promise<string | null> {
   try {
-    const fileBuf = fs.readFileSync(filePath);
-    let apkBuf: Buffer = fileBuf;
+    const outerZip = new AdmZip(filePath);
+    const hasRootManifest = Boolean(outerZip.getEntry('AndroidManifest.xml'));
 
-    const outerZip = await JSZip.loadAsync(fileBuf);
-    const hasRootManifest = Boolean(outerZip.files['AndroidManifest.xml']);
-    if (!hasRootManifest) {
-      const innerApks = Object.keys(outerZip.files).filter(
-        (name) => !outerZip.files[name].dir && name.toLowerCase().endsWith('.apk'),
-      );
-      const baseName =
-        innerApks.find((n) => path.basename(n).toLowerCase() === 'base.apk') || innerApks[0];
-      if (baseName) {
-        apkBuf = await outerZip.files[baseName].async('nodebuffer');
-      }
+    let apkBuf: Buffer;
+    let apkZip = outerZip;
+
+    if (hasRootManifest) {
+      apkBuf = fs.readFileSync(filePath);
+    } else {
+      const innerApks = outerZip
+        .getEntries()
+        .filter((e) => !e.isDirectory && e.entryName.toLowerCase().endsWith('.apk'));
+      const baseEntry =
+        innerApks.find((e) => path.basename(e.entryName).toLowerCase() === 'base.apk') ||
+        innerApks[0];
+      if (!baseEntry) return null;
+      apkBuf = baseEntry.getData();
+      apkZip = new AdmZip(apkBuf);
     }
 
     // 1. Try APK Signature Scheme v2 / v3
@@ -622,12 +870,11 @@ export async function extractApkSigningCertSha256(filePath: string): Promise<str
     if (v2v3) return v2v3;
 
     // 2. Fallback to v1 JAR signature block (META-INF/*.RSA|EC|DSA)
-    const apkZip = apkBuf === fileBuf ? outerZip : await JSZip.loadAsync(apkBuf);
-    const sigEntryName = Object.keys(apkZip.files).find((name) =>
-      /^META-INF\/[^/]+\.(RSA|EC|DSA)$/i.test(name),
-    );
-    if (sigEntryName) {
-      const pkcs7Buf = await apkZip.files[sigEntryName].async('nodebuffer');
+    const sigEntry = apkZip
+      .getEntries()
+      .find((e) => !e.isDirectory && /^META-INF\/[^/]+\.(RSA|EC|DSA)$/i.test(e.entryName));
+    if (sigEntry) {
+      const pkcs7Buf = sigEntry.getData();
       const v1 = extractCertFingerprintFromDerContainer(pkcs7Buf);
       if (v1) return v1;
     }
@@ -646,9 +893,10 @@ export function summarizeSingleLineError(raw: string): string {
     .map((l) => l.trim())
     .filter(Boolean);
 
-  // If Python Traceback or multi-line error, pick the final concise exception/message line
   const isTraceback = lines.some((l) => l.startsWith('Traceback (most recent call last):'));
-  let summary = isTraceback ? lines[lines.length - 1] : lines.find((l) => !l.startsWith('Command failed:')) || lines[lines.length - 1];
+  let summary = isTraceback
+    ? lines[lines.length - 1]
+    : lines.find((l) => !l.startsWith('Command failed:')) || lines[lines.length - 1];
 
   if (summary.length > 220) {
     summary = `${summary.slice(0, 217)}...`;

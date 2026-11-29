@@ -5,9 +5,10 @@ import { EventEmitter } from 'node:events';
 import type { ArchType, DownloadJobEvent, PackageFormat } from '../../shared/types.ts';
 import { buildDownloadFilename, sanitizeVersionForFilename } from '../../shared/filename.ts';
 import { appendDownloadLog, appendLog, getStore, saveStore } from '../utils/store.ts';
-import { findValidCacheEntry, storeInCache } from '../utils/cache.ts';
+import { findValidCacheEntry, getCacheEntryByKey, storeInCache } from '../utils/cache.ts';
 import { PROVIDERS_MAP } from '../providers/registry.ts';
 import {
+  buildFileAnalysisMetadata,
   extractApkSigningCertSha256,
   inspectArchiveContents,
   summarizeSingleLineError,
@@ -106,6 +107,19 @@ async function runPipeline(
       const isSplitArchive =
         cached.isSplitArchive ?? cached.filename.toLowerCase().endsWith('.xapk');
 
+      let fileInfo = cached.fileInfo;
+      if (!fileInfo) {
+        const diskEntry = getCacheEntryByKey(cached.cacheKey);
+        if (diskEntry) {
+          const inspectedCached = await inspectArchiveContents(diskEntry.filePath);
+          fileInfo = buildFileAnalysisMetadata({
+            inspected: inspectedCached,
+            expectedPackageId: params.packageId,
+            expectedArch: actualArch,
+          });
+        }
+      }
+
       appendDownloadLog({
         packageId: params.packageId,
         appTitle: params.appTitle,
@@ -127,8 +141,8 @@ async function runPipeline(
         percent: 100,
         activeProvider: cached.providerUsed,
         triedProviders: [cached.providerUsed],
-        messageAr: 'تم العثور على الملف في الكاش (24 ساعة) والتحقق من SHA256 بنجاح.',
-        messageEn: 'Served from 24h cache with verified SHA256 checksum.',
+        messageAr: 'تم العثور على الملف في الكاش (24 ساعة) وتحليله والتحقق منه بنجاح.',
+        messageEn: 'Served from 24h cache with verified package & SHA256 inspection.',
         result: {
           cacheKey: cached.cacheKey,
           downloadUrl: `/api/download/file/${cached.cacheKey}`,
@@ -142,8 +156,10 @@ async function runPipeline(
           versionName: cached.versionName ?? null,
           requestedArch: params.arch,
           actualArch,
+          preferredFormat: cached.preferredFormat || params.preferredFormat,
           isSplitArchive,
           fallbackToArmv7: Boolean(cached.fallbackToArmv7),
+          fileInfo,
           fromCache: true,
           expiresAt: cached.expiresAt,
           includesObb: cached.includesObb,
@@ -252,9 +268,42 @@ async function runPipeline(
 
       if (result.success && result.filePath && result.filename) {
         const expectedArch = result.fallbackToArmv7 ? 'armeabi-v7a' : params.arch;
+
+        emitJobEvent(jobId, {
+          jobId,
+          packageId: params.packageId,
+          status: 'hashing',
+          percent: 90,
+          activeProvider: provider.id,
+          triedProviders: [...triedProviders],
+          messageAr: 'جاري تحليل الحزمة (adm-zip / AndroidManifest) ومطابقة الاسم والمعمارية...',
+          messageEn: 'Analyzing package archive (AndroidManifest, SDKs, ABIs, SHA256)...',
+        });
+
+        const inspected = await inspectArchiveContents(result.filePath);
+        const fileInfo = buildFileAnalysisMetadata({
+          inspected,
+          expectedPackageId: params.packageId,
+          expectedArch,
+        });
+
+        // 1. Mandatory package name verification from extracted file metadata
+        if (!fileInfo.packageMatched) {
+          const pkgReason = `[PACKAGE MISMATCH] ${provider.name}: expected "${params.packageId}", got "${inspected.filePackageName || 'unknown'}"`;
+          providerErrors.push(pkgReason);
+          appendLog({
+            level: 'warn',
+            source: `provider:${provider.id}`,
+            packageId: params.packageId,
+            message: pkgReason,
+          });
+          continue;
+        }
+
+        // 2. Mandatory lib/ architecture verification
         const archCheck = await verifyArchiveArchitecture(result.filePath, expectedArch);
-        if (!archCheck.valid) {
-          const mismatchReason = `[ARCH MISMATCH] ${provider.name}: ${archCheck.reason}`;
+        if (!archCheck.valid || !fileInfo.archMatched) {
+          const mismatchReason = `[ARCH MISMATCH] ${provider.name}: ${archCheck.reason || `requested ${expectedArch}, found [${fileInfo.libArchs.join(', ')}]`}`;
           providerErrors.push(mismatchReason);
           appendLog({
             level: 'warn',
@@ -265,18 +314,6 @@ async function runPipeline(
           continue;
         }
 
-        emitJobEvent(jobId, {
-          jobId,
-          packageId: params.packageId,
-          status: 'hashing',
-          percent: 92,
-          activeProvider: provider.id,
-          triedProviders: [...triedProviders],
-          messageAr: 'جاري فحص صيغة الحزمة وحساب البصمة SHA256 وشهادة التوقيع...',
-          messageEn: 'Inspecting archive format, file SHA256 & signing certificate SHA-256...',
-        });
-
-        const inspected = await inspectArchiveContents(result.filePath);
         const resolvedVersion =
           sanitizeVersionForFilename(inspected.versionName) ||
           sanitizeVersionForFilename(result.versionName) ||
@@ -286,8 +323,8 @@ async function runPipeline(
         const isSplitArchive = inspected.isXapk || Boolean(result.isSplitArchive);
 
         const standardizedFilename = buildDownloadFilename({
-          appTitle: params.appTitle,
-          packageId: params.packageId,
+          appTitle: inspected.fileAppName || params.appTitle,
+          packageId: inspected.filePackageName || params.packageId,
           versionName: resolvedVersion,
           extension: resolvedExtension,
         });
@@ -300,6 +337,7 @@ async function runPipeline(
           arch: params.arch,
           actualArch: expectedArch,
           androidApi: params.androidApi,
+          preferredFormat: params.preferredFormat,
           format: resolvedFormat,
           sourceFilePath: result.filePath,
           filename: standardizedFilename,
@@ -309,6 +347,7 @@ async function runPipeline(
           certSha256,
           isSplitArchive,
           fallbackToArmv7: Boolean(result.fallbackToArmv7),
+          fileInfo,
           includesObb: inspected.includesObb || Boolean(result.includesObb),
           splitCount: Math.max(inspected.splitCount, result.splitCount || 1),
         });
@@ -320,12 +359,12 @@ async function runPipeline(
           level: result.fallbackToArmv7 || isSplitArchive ? 'warn' : 'info',
           source: `download:${resolvedSource}`,
           packageId: params.packageId,
-          message: `Requested arch: ${params.arch} | Downloaded arch: ${expectedArch} | Actual file: ${cachedEntry.filename} (${cachedEntry.format}, ${cachedEntry.sizeBytes} bytes)${result.fallbackToArmv7 ? ' [fallback armeabi-v7a for standard APK]' : ''}${isSplitArchive ? ' [split XAPK archive]' : ''}`,
+          message: `Requested arch: ${params.arch} | Downloaded arch: ${expectedArch} | Verified pkg: ${fileInfo.filePackageName} (v${fileInfo.versionName || '?'} / ${fileInfo.versionCode || '?'}) | Actual file: ${cachedEntry.filename} (${cachedEntry.format}, ${cachedEntry.sizeBytes} bytes)${result.fallbackToArmv7 ? ' [fallback armeabi-v7a for standard APK]' : ''}${isSplitArchive ? ' [split XAPK archive]' : ''}`,
         });
 
         appendDownloadLog({
           packageId: params.packageId,
-          appTitle: params.appTitle,
+          appTitle: inspected.fileAppName || params.appTitle,
           filename: cachedEntry.filename,
           format: cachedEntry.format,
           sizeBytes: cachedEntry.sizeBytes,
@@ -344,8 +383,8 @@ async function runPipeline(
           percent: 100,
           activeProvider: provider.id,
           triedProviders: [...triedProviders],
-          messageAr: `اكتمل التجهيز عبر ${resolvedSource} بنجاح.`,
-          messageEn: `Package ready via ${resolvedSource} with verified SHA256.`,
+          messageAr: `اكتمل التجهيز والتحقق عبر ${resolvedSource} بنجاح.`,
+          messageEn: `Package prepared & verified via ${resolvedSource}.`,
           result: {
             cacheKey: cachedEntry.cacheKey,
             downloadUrl: `/api/download/file/${cachedEntry.cacheKey}`,
@@ -359,8 +398,10 @@ async function runPipeline(
             versionName: resolvedVersion,
             requestedArch: params.arch,
             actualArch: expectedArch,
+            preferredFormat: params.preferredFormat,
             isSplitArchive,
             fallbackToArmv7: Boolean(result.fallbackToArmv7),
+            fileInfo,
             fromCache: false,
             expiresAt: cachedEntry.expiresAt,
             includesObb: cachedEntry.includesObb,

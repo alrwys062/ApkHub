@@ -42,10 +42,23 @@ async function startServer(): Promise<void> {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir, { index: false }));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
       const indexHtml = path.join(distDir, 'index.html');
       if (fs.existsSync(indexHtml)) {
-        res.sendFile(indexHtml);
+        const configuredBase = process.env.APP_URL?.trim().replace(/\/+$/, '');
+        const reqOrigin = req.get('host') ? `${req.protocol}://${req.get('host')}` : '';
+        const baseUrl = configuredBase && configuredBase !== 'MY_APP_URL' ? configuredBase : reqOrigin;
+        if (baseUrl) {
+          const html = fs
+            .readFileSync(indexHtml, 'utf8')
+            .replace(
+              /https:\/\/ais-dev-qbay7oogycx7lxqptc3rud-345447895025\.europe-west2\.run\.app/g,
+              baseUrl,
+            );
+          res.type('html').send(html);
+        } else {
+          res.sendFile(indexHtml);
+        }
       } else {
         res.status(503).send('Build artifacts not found. Run npm run build first.');
       }

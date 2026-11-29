@@ -192,11 +192,7 @@ async function fetchFromGooglePlay(
     installs = installMatch[1];
   }
 
-  let size = hl === 'ar' ? 'يختلف حسب الجهاز' : 'Varies with device';
-  const sizeMatch = html.match(/(\d+(?:\.\d+)?\s*(?:MB|GB|ميغابايت|ميجابايت|غيغابايت))/i);
-  if (sizeMatch?.[1]) {
-    size = sizeMatch[1];
-  }
+  const size = '';
 
   let androidRequired = 'Android 7.0+';
   const androidMatch = fullAfText.match(/(\d+(?:\.\d+)?)\s*(?:and up|أو أحدث)/i);
@@ -262,9 +258,11 @@ async function fetchFromGooglePlay(
           versionName: cached.versionName ?? null,
           requestedArch: cached.arch,
           actualArch: cached.actualArch || cached.arch,
+          preferredFormat: cached.preferredFormat,
           isSplitArchive:
             cached.isSplitArchive ?? cached.filename.toLowerCase().endsWith('.xapk'),
           fallbackToArmv7: cached.fallbackToArmv7 ?? false,
+          fileInfo: cached.fileInfo,
           expiresAt: cached.expiresAt,
         }
       : null,
@@ -319,7 +317,7 @@ async function fetchFromFDroid(packageId: string, country: string, lang: string)
       developer: 'F-Droid Open Source',
       version: latest.versionName || '1.0',
       versionCode: latest.versionCode ? String(latest.versionCode) : undefined,
-      size: 'Direct APK',
+      size: '',
       updatedOn: lang === 'ar' ? 'إصدار مفتوح المصدر' : 'FOSS Release',
       androidRequired: 'Android 6.0+',
       installs: 'FOSS',
@@ -347,9 +345,11 @@ async function fetchFromFDroid(packageId: string, country: string, lang: string)
             versionName: cached.versionName ?? null,
             requestedArch: cached.arch,
             actualArch: cached.actualArch || cached.arch,
+            preferredFormat: cached.preferredFormat,
             isSplitArchive:
               cached.isSplitArchive ?? cached.filename.toLowerCase().endsWith('.xapk'),
             fallbackToArmv7: cached.fallbackToArmv7 ?? false,
+            fileInfo: cached.fileInfo,
             expiresAt: cached.expiresAt,
           }
         : null,

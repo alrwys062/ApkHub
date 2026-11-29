@@ -11,6 +11,18 @@ export interface AppSearchResultItem {
   priceText: string;
 }
 
+export interface FileAnalysisMetadata {
+  filePackageName: string | null;
+  fileAppName: string | null;
+  versionName: string | null;
+  versionCode: string | null;
+  minSdk: number | null;
+  targetSdk: number | null;
+  libArchs: string[];
+  packageMatched: boolean;
+  archMatched: boolean;
+}
+
 export interface AppMetadata {
   packageId: string;
   title: string;
@@ -44,8 +56,10 @@ export interface AppMetadata {
     versionName?: string | null;
     requestedArch?: ArchType;
     actualArch?: ArchType;
+    preferredFormat?: PackageFormat;
     isSplitArchive?: boolean;
     fallbackToArmv7?: boolean;
+    fileInfo?: FileAnalysisMetadata;
     expiresAt: string;
   } | null;
 }
@@ -83,8 +97,10 @@ export interface DownloadJobEvent {
     versionName?: string | null;
     requestedArch?: ArchType;
     actualArch?: ArchType;
+    preferredFormat?: PackageFormat;
     isSplitArchive?: boolean;
     fallbackToArmv7?: boolean;
+    fileInfo?: FileAnalysisMetadata;
     fromCache: boolean;
     expiresAt: string;
     includesObb: boolean;
@@ -141,6 +157,7 @@ export interface CacheEntry {
   arch: ArchType;
   actualArch?: ArchType;
   androidApi: number;
+  preferredFormat?: PackageFormat;
   format: string;
   filename: string;
   sizeBytes: number;
@@ -151,6 +168,7 @@ export interface CacheEntry {
   versionName?: string | null;
   isSplitArchive?: boolean;
   fallbackToArmv7?: boolean;
+  fileInfo?: FileAnalysisMetadata;
   includesObb: boolean;
   splitCount: number;
   createdAt: string;

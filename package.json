@@ -14,7 +14,10 @@
   "dependencies": {
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/adm-zip": "^0.5.8",
     "@vitejs/plugin-react": "^6.1.1",
+    "adm-zip": "^0.6.1",
+    "app-info-parser": "^1.1.6",
     "cheerio": "^1.2.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",

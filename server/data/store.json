@@ -1,14 +1,16 @@
 {
   "adminPasswordHash": null,
+  "jwtSigningSecret": "e44c4c4b7f18c29d656b680c84e0f2259b60fa662c03a4659ff20a8f978c8003",
+  "adminSessions": [],
   "providers": [
     {
       "id": "apkeep",
       "name": "apkeep",
-      "descriptionAr": "أداة Rust عالية السرعة تدعم Google Play و APKPure و F-Droid و Huawei AppGallery",
-      "descriptionEn": "Fast Rust downloader supporting Google Play, APKPure, F-Droid & Huawei AppGallery",
+      "descriptionAr": "أداة Rust عالية السرعة (المصدر الافتراضي APKPure ثم F-Droid كخيار أخير)",
+      "descriptionEn": "Fast Rust downloader (APKPure default, then F-Droid as last fallback)",
       "enabled": true,
       "priority": 1,
-      "sourcesLabel": "Google Play · APKPure · F-Droid · AppGallery"
+      "sourcesLabel": "APKPure (Default) · F-Droid (Last)"
     },
     {
       "id": "gplayapi",
@@ -22,25 +24,25 @@
     {
       "id": "gplaycli",
       "name": "gplaycli",
-      "descriptionAr": "عميل Python احتياطي لتحميل حزم Google Play عبر سطر الأوامر",
-      "descriptionEn": "Python CLI fallback provider for Google Play package retrieval",
+      "descriptionAr": "عميل Python احتياطي (خيار أخير) لتحميل حزم Google Play عبر سطر الأوامر",
+      "descriptionEn": "Python CLI fallback provider (last resort) for Google Play package retrieval",
       "enabled": true,
       "priority": 3,
-      "sourcesLabel": "Google Play CLI"
+      "sourcesLabel": "Google Play CLI (Last Option)"
     },
     {
       "id": "aurora-dispenser",
       "name": "Aurora Dispenser & Public Repo",
-      "descriptionAr": "توليد جلسة Aurora مجهولة + التحقق من مستودعات F-Droid المباشرة",
-      "descriptionEn": "Aurora Store anonymous token dispenser & direct F-Droid verified repo fallback",
+      "descriptionAr": "خيار أخير: جلسة Aurora مجهولة + التحقق من مستودع F-Droid الرسمي",
+      "descriptionEn": "Last option: Aurora Store anonymous token dispenser & direct F-Droid verified repo",
       "enabled": true,
       "priority": 4,
-      "sourcesLabel": "Aurora Dispenser · F-Droid Repo"
+      "sourcesLabel": "Aurora Dispenser · F-Droid (Last Option)"
     }
   ],
   "blockedPackages": [],
   "stats": {
-    "totalLookups": 2,
+    "totalLookups": 4,
     "totalDownloads": 0,
     "cacheHits": 0,
     "blockedAttempts": 0,
@@ -55,5 +57,6 @@
     "maxEntries": 150
   },
   "errorLogs": [],
+  "downloadLogs": [],
   "reports": []
 }

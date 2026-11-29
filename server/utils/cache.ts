@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import type { ArchType, CacheEntry } from '../../shared/types.ts';
+import type { ArchType, CacheEntry, FileAnalysisMetadata, PackageFormat } from '../../shared/types.ts';
 import { getStore } from './store.ts';
 import { resolveConfinedPath } from './validation.ts';
 
@@ -140,6 +140,7 @@ export async function storeInCache(params: {
   arch: ArchType;
   actualArch?: ArchType;
   androidApi: number;
+  preferredFormat?: PackageFormat;
   format: string;
   sourceFilePath: string;
   filename: string;
@@ -149,13 +150,15 @@ export async function storeInCache(params: {
   certSha256?: string | null;
   isSplitArchive?: boolean;
   fallbackToArmv7?: boolean;
+  fileInfo?: FileAnalysisMetadata;
   includesObb: boolean;
   splitCount: number;
 }): Promise<CacheEntry> {
   ensureCacheDir();
   const store = getStore();
   const ttlMs = Math.max(1, store.cacheSettings.ttlHours) * 60 * 60 * 1000;
-  const cacheKey = buildCacheKey(params.packageId, params.arch, params.androidApi, params.format);
+  const keyFormat = params.preferredFormat || params.format.toLowerCase();
+  const cacheKey = buildCacheKey(params.packageId, params.arch, params.androidApi, keyFormat);
   const ext = path.extname(params.filename).replace('.', '') || 'apk';
   const destPath = getCacheFilePath(cacheKey, ext);
 
@@ -170,6 +173,7 @@ export async function storeInCache(params: {
     arch: params.arch,
     actualArch: params.actualArch || params.arch,
     androidApi: params.androidApi,
+    preferredFormat: params.preferredFormat,
     format: params.format,
     filename: params.filename,
     sizeBytes: stat.size,
@@ -180,6 +184,7 @@ export async function storeInCache(params: {
     versionName: params.versionName ?? null,
     isSplitArchive: Boolean(params.isSplitArchive),
     fallbackToArmv7: Boolean(params.fallbackToArmv7),
+    fileInfo: params.fileInfo,
     includesObb: params.includesObb,
     splitCount: params.splitCount,
     createdAt: now.toISOString(),

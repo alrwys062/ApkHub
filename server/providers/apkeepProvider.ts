@@ -232,6 +232,18 @@ export const apkeepProvider: ApkProvider = {
         continue;
       }
 
+      // Mandatory package name verification against requested packageId
+      if (
+        !bundled.filePackageName ||
+        bundled.filePackageName.toLowerCase() !== ctx.packageId.toLowerCase()
+      ) {
+        fs.rmSync(sourceDir, { recursive: true, force: true });
+        subErrors.push(
+          `${source}: package name mismatch (expected ${ctx.packageId}, got ${bundled.filePackageName || 'unknown'})`,
+        );
+        continue;
+      }
+
       // Mandatory lib/ architecture verification
       const archCheck = await verifyArchiveArchitecture(bundled.filePath, ctx.arch);
       if (!archCheck.valid) {
@@ -290,7 +302,11 @@ export const apkeepProvider: ApkProvider = {
               reportedVersion: armv7Ver,
             });
 
-            if (armv7Bundled && !armv7Bundled.isSplitArchive) {
+            if (
+              armv7Bundled &&
+              !armv7Bundled.isSplitArchive &&
+              armv7Bundled.filePackageName?.toLowerCase() === ctx.packageId.toLowerCase()
+            ) {
               const armv7ArchCheck = await verifyArchiveArchitecture(
                 armv7Bundled.filePath,
                 'armeabi-v7a',
@@ -310,6 +326,13 @@ export const apkeepProvider: ApkProvider = {
                   splitCount: armv7Bundled.splitCount,
                 };
               }
+            } else if (
+              armv7Bundled &&
+              armv7Bundled.filePackageName?.toLowerCase() !== ctx.packageId.toLowerCase()
+            ) {
+              subErrors.push(
+                `apk-pure (armeabi-v7a fallback): package name mismatch (expected ${ctx.packageId}, got ${armv7Bundled.filePackageName || 'unknown'})`,
+              );
             }
           }
           subErrors.push(`apk-pure (armeabi-v7a fallback): no standalone APK available (only XAPK)`);
