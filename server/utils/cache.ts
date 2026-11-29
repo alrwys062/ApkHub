@@ -179,6 +179,8 @@ export async function storeInCache(params: {
   certSha256?: string | null;
   isSplitArchive?: boolean;
   fallbackToArmv7?: boolean;
+  archWarningAr?: string | null;
+  archWarningEn?: string | null;
   fileInfo?: FileAnalysisMetadata;
   includesObb: boolean;
   splitCount: number;
@@ -217,6 +219,8 @@ export async function storeInCache(params: {
     versionName: params.versionName ?? null,
     isSplitArchive: Boolean(params.isSplitArchive),
     fallbackToArmv7: Boolean(params.fallbackToArmv7),
+    archWarningAr: params.archWarningAr ?? null,
+    archWarningEn: params.archWarningEn ?? null,
     fileInfo: params.fileInfo,
     includesObb: params.includesObb,
     splitCount: params.splitCount,

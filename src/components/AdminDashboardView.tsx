@@ -13,7 +13,7 @@ import {
   Shield,
   Trash2,
 } from 'lucide-react';
-import type { AdminDashboardData, ErrorLogEntry } from '../../shared/types';
+import type { AdminDashboardData, DownloadLogEntry, ErrorLogEntry } from '../../shared/types';
 import { SUPPORTED_COUNTRIES } from '../../shared/deviceProfiles';
 import type { Lang } from '../i18n/translations';
 import { formatBytes } from '../utils/packageParser';
@@ -50,6 +50,18 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
   const formatSingleLog = (log: ErrorLogEntry) => {
     const pkgPart = log.packageId ? ` | Package: ${log.packageId}` : '';
     return `[${log.level.toUpperCase()}] ${log.source}${pkgPart} | ${new Date(log.timestamp).toLocaleString()}\n${log.message}`;
+  };
+
+  const formatSingleDownloadLog = (dl: DownloadLogEntry) => {
+    const speedPart =
+      typeof dl.avgSpeedBytesPerSec === 'number' && dl.avgSpeedBytesPerSec > 0
+        ? ` | Speed: ${(dl.avgSpeedBytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`
+        : '';
+    const durPart =
+      typeof dl.durationMs === 'number' && dl.durationMs > 0
+        ? ` | Duration: ${(dl.durationMs / 1000).toFixed(1)}s`
+        : '';
+    return `${dl.filename} (${dl.format}, ${formatBytes(dl.sizeBytes)})\nApp: ${dl.appTitle} (${dl.packageId})\nArch: ${dl.requestedArch} -> ${dl.actualArch} | Source: ${dl.sourceUsed}${dl.fromCache ? ' (cache)' : ''}${durPart}${speedPart}\nTime: ${new Date(dl.timestamp).toLocaleString()}`;
   };
 
   const copyTextWithFallback = async (text: string, key: string) => {
@@ -102,6 +114,35 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadRejectedFile = async () => {
+    if (!token || !dashboard?.lastRejectedFile) return;
+    try {
+      const res = await fetch('/api/admin/rejected-file/download', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        setFeedbackMsg(
+          isAr
+            ? 'انتهت صلاحية الملف المرفوض أو لم يعد متاحاً.'
+            : 'Rejected file has expired or is no longer available.',
+        );
+        void fetchDashboard();
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = dashboard.lastRejectedFile.filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch {
+      setFeedbackMsg(isAr ? 'تعذر تنزيل الملف المرفوض.' : 'Failed to download rejected file.');
+    }
   };
 
   const fetchAdminStatus = useCallback(async () => {
@@ -775,12 +816,34 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
                     <span translate="no" className="notranslate font-mono font-bold text-emerald-300" dir="ltr">
                       {dl.filename}
                     </span>
-                    <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                      <span translate="no" className="notranslate">
-                        {dl.format}
-                      </span>{' '}
-                      · {formatBytes(dl.sizeBytes)} · {new Date(dl.timestamp).toLocaleString()}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                        <span translate="no" className="notranslate">
+                          {dl.format}
+                        </span>{' '}
+                        · {formatBytes(dl.sizeBytes)} · {new Date(dl.timestamp).toLocaleString()}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void copyTextWithFallback(formatSingleDownloadLog(dl), `dl-${dl.id}`)}
+                        className="inline-flex items-center gap-1 rounded-md border border-violet-400/25 px-2 py-1 text-[11px] font-semibold text-slate-200 hover:bg-violet-500/20"
+                      >
+                        {copiedKey === `dl-${dl.id}` ? (
+                          <Check className="h-3 w-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        <span>
+                          {copiedKey === `dl-${dl.id}`
+                            ? isAr
+                              ? 'تم النسخ'
+                              : 'Copied'
+                            : isAr
+                              ? 'نسخ'
+                              : 'Copy'}
+                        </span>
+                      </button>
+                    </div>
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-300">
                     <span translate="no" className="notranslate">
@@ -866,6 +929,55 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
               </button>
             </div>
           </div>
+          {dashboard.lastRejectedFile && (
+            <div className="mb-4 flex flex-col justify-between gap-3 rounded-2xl border border-amber-400/30 bg-amber-500/10 p-4 text-xs sm:flex-row sm:items-center">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2 font-bold text-amber-200">
+                  <span>
+                    {isAr
+                      ? 'آخر ملف مرفوض (متاح للفحص 10 دقائق)'
+                      : 'Last Rejected File (Kept 10m for Inspection)'}
+                  </span>
+                  <span translate="no" className="notranslate font-mono text-white" dir="ltr">
+                    {dashboard.lastRejectedFile.filename}
+                  </span>
+                  <span className="font-mono text-[11px] text-amber-300 tabular-nums">
+                    ({formatBytes(dashboard.lastRejectedFile.sizeBytes)})
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-200">
+                  <span translate="no" className="notranslate font-mono" dir="ltr">
+                    {dashboard.lastRejectedFile.packageId}
+                  </span>
+                  <span translate="no" className="notranslate font-mono text-slate-300" dir="ltr">
+                    source: {dashboard.lastRejectedFile.source}
+                  </span>
+                  {dashboard.lastRejectedFile.libArchs.length > 0 && (
+                    <span translate="no" className="notranslate font-mono text-blue-200" dir="ltr">
+                      lib/: {dashboard.lastRejectedFile.libArchs.join(', ')}
+                    </span>
+                  )}
+                  <span className="text-amber-100">
+                    {dashboard.lastRejectedFile.reason}
+                  </span>
+                  <span className="text-slate-400">
+                    {isAr ? 'ينتهي:' : 'Expires:'}{' '}
+                    {new Date(dashboard.lastRejectedFile.expiresAt).toLocaleTimeString()}
+                  </span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleDownloadRejectedFile()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-400/40 bg-[#151038]/90 px-3.5 py-2 text-xs font-bold text-amber-100 hover:bg-amber-500/20 whitespace-nowrap"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>{isAr ? 'تنزيل للفحص' : 'Download to Inspect'}</span>
+              </button>
+            </div>
+          )}
+
           {dashboard.errorLogs.length === 0 ? (
             <p className="text-sm text-slate-400">{isAr ? 'السجل فارغ.' : 'No error logs recorded.'}</p>
           ) : (
@@ -912,7 +1024,7 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
                   </div>
                   <p
                     translate="no"
-                    className="notranslate mt-1.5 text-slate-200 select-text"
+                    className="notranslate mt-1.5 whitespace-pre-line font-mono text-[11px] text-slate-200 select-text"
                     style={{ userSelect: 'text' }}
                   >
                     {log.message}

@@ -62,6 +62,8 @@ export interface AppMetadata {
     preferredFormat?: PackageFormat;
     isSplitArchive?: boolean;
     fallbackToArmv7?: boolean;
+    archWarningAr?: string | null;
+    archWarningEn?: string | null;
     fileInfo?: FileAnalysisMetadata;
     expiresAt: string;
   } | null;
@@ -116,6 +118,8 @@ export interface DownloadJobEvent {
     preferredFormat?: PackageFormat;
     isSplitArchive?: boolean;
     fallbackToArmv7?: boolean;
+    archWarningAr?: string | null;
+    archWarningEn?: string | null;
     fileInfo?: FileAnalysisMetadata;
     fromCache: boolean;
     expiresAt: string;
@@ -186,6 +190,8 @@ export interface CacheEntry {
   versionName?: string | null;
   isSplitArchive?: boolean;
   fallbackToArmv7?: boolean;
+  archWarningAr?: string | null;
+  archWarningEn?: string | null;
   fileInfo?: FileAnalysisMetadata;
   includesObb: boolean;
   splitCount: number;
@@ -210,6 +216,18 @@ export interface BrokenSourceSummary {
   recentPackages: string[];
 }
 
+export interface RejectedFileInfo {
+  id: string;
+  filename: string;
+  packageId: string;
+  sizeBytes: number;
+  reason: string;
+  source: string;
+  libArchs: string[];
+  createdAt: string;
+  expiresAt: string;
+}
+
 export interface AdminDashboardData {
   stats: {
     totalLookups: number;
@@ -228,6 +246,7 @@ export interface AdminDashboardData {
   brokenSourceReports?: BrokenSourceReportEntry[];
   brokenSourceSummary?: BrokenSourceSummary[];
   cacheEntries: CacheEntry[];
+  lastRejectedFile?: RejectedFileInfo | null;
   cacheSettings: {
     ttlHours: number;
     maxEntries: number;

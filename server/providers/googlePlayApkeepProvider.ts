@@ -1,13 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ApkProvider, ProviderDownloadContext, ProviderDownloadResult } from './types.ts';
-import { finalizeDownloadedArtifacts, verifyArchiveArchitecture } from '../utils/bundler.ts';
+import type { ArchType } from '../../shared/types.ts';
+import { evaluateArchiveArchitecture, finalizeDownloadedArtifacts } from '../utils/bundler.ts';
 import {
   APKEEP_STALL_TIMEOUT_MS,
+  formatOutputFilesSummary,
   getApkeepMaxDurationMs,
   hasApkeepBinary,
+  listDirectoryFilesWithSizes,
   runCommandWithActivityTimeout,
 } from '../utils/apkeepRunner.ts';
+import { saveLastRejectedFile } from '../utils/rejectedFile.ts';
+import { appendLog } from '../utils/store.ts';
 import { FileTooLargeError } from '../utils/streaming.ts';
 
 export function hasGooglePlayCredentials(): boolean {
@@ -78,6 +83,17 @@ export const googlePlayApkeepProvider: ApkProvider = {
     });
 
     if (attempt.fileTooLarge) {
+      appendLog({
+        level: 'warn',
+        source: 'provider:google-play',
+        packageId: ctx.packageId,
+        message: [
+          `Cmd: ${attempt.sanitizedCommand}`,
+          `ExitCode: ${attempt.exitCode ?? 'null'} | RequestedArch: ${ctx.arch}`,
+          `Files: ${formatOutputFilesSummary(attempt.outputFiles)}`,
+          `Result: REJECTED — ${attempt.error}`,
+        ].join('\n'),
+      });
       fs.rmSync(outDir, { recursive: true, force: true });
       return {
         success: false,
@@ -87,6 +103,17 @@ export const googlePlayApkeepProvider: ApkProvider = {
     }
 
     if (!attempt.ok) {
+      appendLog({
+        level: 'warn',
+        source: 'provider:google-play',
+        packageId: ctx.packageId,
+        message: [
+          `Cmd: ${attempt.sanitizedCommand}`,
+          `ExitCode: ${attempt.exitCode ?? 'null'} | RequestedArch: ${ctx.arch}`,
+          `Files: ${formatOutputFilesSummary(attempt.outputFiles)}`,
+          `Result: FAILED — ${attempt.error || 'apkeep google-play download failed'}`,
+        ].join('\n'),
+      });
       fs.rmSync(outDir, { recursive: true, force: true });
       return {
         success: false,
@@ -115,31 +142,141 @@ export const googlePlayApkeepProvider: ApkProvider = {
     }
 
     if (!bundled) {
+      const anyFile = listDirectoryFilesWithSizes(outDir)[0];
+      if (anyFile) {
+        await saveLastRejectedFile({
+          sourceFilePath: anyFile.fullPath,
+          filename: anyFile.name,
+          packageId: ctx.packageId,
+          reason: 'Output contained no valid .apk/.xapk/.apks artifact',
+          source: 'google-play',
+        });
+      }
+      appendLog({
+        level: 'warn',
+        source: 'provider:google-play',
+        packageId: ctx.packageId,
+        message: [
+          `Cmd: ${attempt.sanitizedCommand}`,
+          `ExitCode: ${attempt.exitCode ?? 'null'} | RequestedArch: ${ctx.arch}`,
+          `Files: ${formatOutputFilesSummary(attempt.outputFiles)}`,
+          `Result: REJECTED — completed without valid APK/XAPK/APKS output`,
+        ].join('\n'),
+      });
+      fs.rmSync(outDir, { recursive: true, force: true });
       return {
         success: false,
         error: 'google-play (apkeep) completed without APK/XAPK output.',
       };
     }
 
+    if (bundled.sizeBytes === 0 || !bundled.isValidZip) {
+      const reason =
+        bundled.sizeBytes === 0
+          ? 'Zero-byte empty file'
+          : `Corrupt or unreadable ZIP/APK (${bundled.zipError || 'invalid archive'})`;
+      await saveLastRejectedFile({
+        sourceFilePath: bundled.filePath,
+        filename: bundled.filename,
+        packageId: ctx.packageId,
+        reason,
+        source: 'google-play',
+        libArchs: bundled.libArchs,
+      });
+      appendLog({
+        level: 'warn',
+        source: 'provider:google-play',
+        packageId: ctx.packageId,
+        message: [
+          `Cmd: ${attempt.sanitizedCommand}`,
+          `ExitCode: ${attempt.exitCode ?? 'null'} | RequestedArch: ${ctx.arch}`,
+          `Files: ${formatOutputFilesSummary(attempt.outputFiles)}`,
+          `LibArchs: [${bundled.libArchs.join(', ') || 'none'}]`,
+          `Result: REJECTED — ${reason}`,
+        ].join('\n'),
+      });
+      fs.rmSync(outDir, { recursive: true, force: true });
+      return { success: false, error: `google-play: ${reason}` };
+    }
+
     if (
       !bundled.filePackageName ||
       bundled.filePackageName.toLowerCase() !== ctx.packageId.toLowerCase()
     ) {
+      const reason = `Package name mismatch (expected ${ctx.packageId}, got ${bundled.filePackageName || 'unknown'})`;
+      await saveLastRejectedFile({
+        sourceFilePath: bundled.filePath,
+        filename: bundled.filename,
+        packageId: ctx.packageId,
+        reason,
+        source: 'google-play',
+        libArchs: bundled.libArchs,
+      });
+      appendLog({
+        level: 'warn',
+        source: 'provider:google-play',
+        packageId: ctx.packageId,
+        message: [
+          `Cmd: ${attempt.sanitizedCommand}`,
+          `ExitCode: ${attempt.exitCode ?? 'null'} | RequestedArch: ${ctx.arch}`,
+          `Files: ${formatOutputFilesSummary(attempt.outputFiles)}`,
+          `LibArchs: [${bundled.libArchs.join(', ') || 'none'}]`,
+          `Result: REJECTED — ${reason}`,
+        ].join('\n'),
+      });
+      fs.rmSync(outDir, { recursive: true, force: true });
+      return { success: false, error: `google-play: ${reason}` };
+    }
+
+    const archEval = await evaluateArchiveArchitecture(bundled.filePath, ctx.arch);
+    if (!archEval.isValidZip || !archEval.hasAnyArm) {
+      const reason = archEval.reason || `No ARM architecture in lib/: found [${archEval.foundAbis.join(', ')}]`;
+      await saveLastRejectedFile({
+        sourceFilePath: bundled.filePath,
+        filename: bundled.filename,
+        packageId: ctx.packageId,
+        reason,
+        source: 'google-play',
+        libArchs: archEval.foundAbis,
+      });
+      appendLog({
+        level: 'warn',
+        source: 'provider:google-play',
+        packageId: ctx.packageId,
+        message: [
+          `Cmd: ${attempt.sanitizedCommand}`,
+          `ExitCode: ${attempt.exitCode ?? 'null'} | RequestedArch: ${ctx.arch}`,
+          `Files: ${formatOutputFilesSummary(attempt.outputFiles)}`,
+          `LibArchs: [${archEval.foundAbis.join(', ') || 'none'}]`,
+          `Result: REJECTED — ${reason}`,
+        ].join('\n'),
+      });
       fs.rmSync(outDir, { recursive: true, force: true });
       return {
         success: false,
-        error: `google-play: package name mismatch (expected ${ctx.packageId}, got ${bundled.filePackageName || 'unknown'})`,
+        onlyAvailableArchs: archEval.foundAbis.length > 0 ? archEval.foundAbis : undefined,
+        error: `google-play: ${reason}`,
       };
     }
 
-    const archCheck = await verifyArchiveArchitecture(bundled.filePath, ctx.arch);
-    if (!archCheck.valid) {
-      fs.rmSync(outDir, { recursive: true, force: true });
-      return {
-        success: false,
-        error: `google-play: ${archCheck.reason}`,
-      };
-    }
+    const resolvedActualArch: ArchType = archEval.exactMatch
+      ? ctx.arch
+      : archEval.foundAbis.includes('arm64-v8a')
+        ? 'arm64-v8a'
+        : 'armeabi-v7a';
+
+    appendLog({
+      level: archEval.archWarningAr ? 'warn' : 'info',
+      source: 'provider:google-play',
+      packageId: ctx.packageId,
+      message: [
+        `Cmd: ${attempt.sanitizedCommand}`,
+        `ExitCode: ${attempt.exitCode ?? 'null'} | RequestedArch: ${ctx.arch} | Version: ${bundled.versionName || 'unknown'}`,
+        `Files: ${formatOutputFilesSummary(attempt.outputFiles)}`,
+        `LibArchs: [${archEval.foundAbis.join(', ') || 'none (no lib/)'}]`,
+        `Result: ${archEval.archWarningEn ? `ACCEPTED (${archEval.archWarningEn})` : 'ACCEPTED'}`,
+      ].join('\n'),
+    });
 
     return {
       success: true,
@@ -148,9 +285,11 @@ export const googlePlayApkeepProvider: ApkProvider = {
       format: bundled.format,
       sourceUsed: 'google-play',
       versionName: bundled.versionName,
-      actualArch: ctx.arch,
+      actualArch: resolvedActualArch,
       isSplitArchive: bundled.isSplitArchive,
       fallbackToArmv7: false,
+      archWarningAr: archEval.archWarningAr,
+      archWarningEn: archEval.archWarningEn,
       includesObb: bundled.includesObb,
       splitCount: bundled.splitCount,
     };

@@ -25,6 +25,88 @@ export async function hasApkeepBinary(): Promise<boolean> {
   }
 }
 
+export interface OutputFileInfo {
+  name: string;
+  fullPath: string;
+  sizeBytes: number;
+}
+
+export function listDirectoryFilesWithSizes(dir: string, baseDir = dir): OutputFileInfo[] {
+  if (!fs.existsSync(dir)) return [];
+  const results: OutputFileInfo[] = [];
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        results.push(...listDirectoryFilesWithSizes(fullPath, baseDir));
+      } else if (entry.isFile()) {
+        try {
+          const stat = fs.statSync(fullPath);
+          results.push({
+            name: path.relative(baseDir, fullPath) || entry.name,
+            fullPath,
+            sizeBytes: stat.size,
+          });
+        } catch {
+          // ignore racing file removal
+        }
+      }
+    }
+  } catch {
+    // ignore transient directory read error
+  }
+  return results;
+}
+
+export function formatOutputFilesSummary(files: Array<{ name: string; sizeBytes: number }>): string {
+  if (files.length === 0) return 'none';
+  return files
+    .map((f) => `${f.name} (${(f.sizeBytes / (1024 * 1024)).toFixed(2)} MB / ${f.sizeBytes} B)`)
+    .join(', ');
+}
+
+export function formatSanitizedCommand(command: string, args: string[]): string {
+  const secretFlags = new Set(['-t', '--token', '-e', '--email', '-p', '--password', '--aas-token']);
+  const sanitized: string[] = [];
+  let redactNext = false;
+
+  for (const arg of args) {
+    if (redactNext) {
+      sanitized.push('[REDACTED]');
+      redactNext = false;
+      continue;
+    }
+
+    const lower = arg.toLowerCase();
+    if (secretFlags.has(lower)) {
+      sanitized.push(arg);
+      redactNext = true;
+      continue;
+    }
+
+    if (
+      lower.startsWith('--token=') ||
+      lower.startsWith('--email=') ||
+      lower.startsWith('--password=') ||
+      lower.startsWith('--aas-token=')
+    ) {
+      const eqIdx = arg.indexOf('=');
+      sanitized.push(`${arg.slice(0, eqIdx + 1)}[REDACTED]`);
+      continue;
+    }
+
+    let cleaned = arg
+      .replace(/aas_et\/[A-Za-z0-9._-]+/g, '[REDACTED]')
+      .replace(/(token|password|aas_token|email)=([^\s,;]+)/gi, '$1=[REDACTED]');
+    if (/[\s;]/.test(cleaned)) {
+      cleaned = `'${cleaned}'`;
+    }
+    sanitized.push(cleaned);
+  }
+
+  return `${command} ${sanitized.join(' ')}`.trim();
+}
+
 export function getDirectoryBytesRecursive(dir: string): number {
   if (!fs.existsSync(dir)) return 0;
   let total = 0;
@@ -96,6 +178,9 @@ export function computeBytesProgressPercent(params: {
 
 export interface ActivitySpawnResult {
   ok: boolean;
+  exitCode: number | null;
+  sanitizedCommand: string;
+  outputFiles: Array<{ name: string; sizeBytes: number }>;
   stdout?: string;
   error?: string;
   timedOut?: boolean;
@@ -144,6 +229,8 @@ export async function runCommandWithActivityTimeout(params: {
     onProgress,
   } = params;
 
+  const sanitizedCommand = formatSanitizedCommand(command, args);
+
   return new Promise<ActivitySpawnResult>((resolve) => {
     const child = spawn(command, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
 
@@ -157,13 +244,21 @@ export async function runCommandWithActivityTimeout(params: {
     let reportedPercent: number | null = null;
     const byteSamples: Array<{ t: number; bytes: number }> = [{ t: startedAt, bytes: lastBytes }];
 
-    const finish = (res: ActivitySpawnResult) => {
+    const finish = (res: Omit<ActivitySpawnResult, 'sanitizedCommand' | 'outputFiles'>) => {
       if (settled) return;
       settled = true;
       clearInterval(pollTimer);
       clearTimeout(maxTimer);
       signal.removeEventListener('abort', onParentAbort);
-      resolve(res);
+      const outputFiles = listDirectoryFilesWithSizes(outDir).map(({ name, sizeBytes }) => ({
+        name,
+        sizeBytes,
+      }));
+      resolve({
+        ...res,
+        sanitizedCommand,
+        outputFiles,
+      });
     };
 
     const killChild = () => {
@@ -189,6 +284,7 @@ export async function runCommandWithActivityTimeout(params: {
       const limitMb = Math.round(maxBytes / (1024 * 1024));
       finish({
         ok: false,
+        exitCode: null,
         fileTooLarge: true,
         sizeBytes: observedBytes,
         error: `${sourceLabel}: file size (${mb} MB) exceeds maximum allowed limit (${limitMb} MB).`,
@@ -199,6 +295,7 @@ export async function runCommandWithActivityTimeout(params: {
       killChild();
       finish({
         ok: false,
+        exitCode: null,
         timedOut: true,
         error: `${sourceLabel}: aborted by pipeline signal`,
       });
@@ -206,7 +303,12 @@ export async function runCommandWithActivityTimeout(params: {
 
     if (signal.aborted) {
       killChild();
-      finish({ ok: false, timedOut: true, error: `${sourceLabel}: aborted before start` });
+      finish({
+        ok: false,
+        exitCode: null,
+        timedOut: true,
+        error: `${sourceLabel}: aborted before start`,
+      });
       return;
     }
     signal.addEventListener('abort', onParentAbort, { once: true });
@@ -215,6 +317,7 @@ export async function runCommandWithActivityTimeout(params: {
       killChild();
       finish({
         ok: false,
+        exitCode: null,
         timedOut: true,
         maxTimedOut: true,
         error: `${sourceLabel}: exceeded max duration limit (${Math.round(maxDurationMs / 60_000)}m)`,
@@ -296,6 +399,7 @@ export async function runCommandWithActivityTimeout(params: {
         killChild();
         finish({
           ok: false,
+          exitCode: null,
           timedOut: true,
           stallTimedOut: true,
           error: `Stalled: downloaded file size did not increase for ${Math.round(stallTimeoutMs / 1000)}s`,
@@ -306,6 +410,7 @@ export async function runCommandWithActivityTimeout(params: {
     child.on('error', (err) => {
       finish({
         ok: false,
+        exitCode: null,
         error: summarizeSingleLineError(err.message || String(err)),
       });
     });
@@ -317,11 +422,12 @@ export async function runCommandWithActivityTimeout(params: {
         return;
       }
       if (code === 0) {
-        finish({ ok: true, stdout, sizeBytes: finalBytes });
+        finish({ ok: true, exitCode: 0, stdout, sizeBytes: finalBytes });
       } else {
         const detail = stderr.trim() || stdout.trim() || `Exited with code ${code}`;
         finish({
           ok: false,
+          exitCode: code,
           error: summarizeSingleLineError(detail),
         });
       }

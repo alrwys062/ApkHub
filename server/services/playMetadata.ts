@@ -48,21 +48,6 @@ function extractAfInitData(html: string): string[] {
   return blocks;
 }
 
-function parseEstimatedPlaySizeBytes(fullAfText: string): number | null {
-  const match = fullAfText.match(/(\d+(?:\.\d+)?)\s*(GB|MB|KB|G|M)\b/i);
-  if (!match) return null;
-  const num = Number(match[1]);
-  const unit = match[2].toUpperCase();
-  if (!Number.isFinite(num) || num <= 0) return null;
-  let bytes = 0;
-  if (unit === 'GB' || unit === 'G') bytes = Math.round(num * 1024 * 1024 * 1024);
-  else if (unit === 'MB' || unit === 'M') bytes = Math.round(num * 1024 * 1024);
-  else if (unit === 'KB') bytes = Math.round(num * 1024);
-  // Sanity bounds: 50 KB to 4 GB
-  if (bytes < 50 * 1024 || bytes > 4 * 1024 * 1024 * 1024) return null;
-  return bytes;
-}
-
 async function fetchEnglishTitleFromPlay(
   packageId: string,
   country: string,
@@ -251,7 +236,7 @@ async function fetchFromGooglePlay(
   }
 
   const size = '';
-  const estimatedSizeBytes = parseEstimatedPlaySizeBytes(fullAfText);
+  const estimatedSizeBytes: number | null = null;
   const resolvedTitleEn =
     hl === 'en'
       ? title
@@ -327,6 +312,8 @@ async function fetchFromGooglePlay(
           isSplitArchive:
             cached.isSplitArchive ?? cached.filename.toLowerCase().endsWith('.xapk'),
           fallbackToArmv7: cached.fallbackToArmv7 ?? false,
+          archWarningAr: cached.archWarningAr ?? null,
+          archWarningEn: cached.archWarningEn ?? null,
           fileInfo: cached.fileInfo,
           expiresAt: cached.expiresAt,
         }
@@ -416,6 +403,8 @@ async function fetchFromFDroid(packageId: string, country: string, lang: string)
             isSplitArchive:
               cached.isSplitArchive ?? cached.filename.toLowerCase().endsWith('.xapk'),
             fallbackToArmv7: cached.fallbackToArmv7 ?? false,
+            archWarningAr: cached.archWarningAr ?? null,
+            archWarningEn: cached.archWarningEn ?? null,
             fileInfo: cached.fileInfo,
             expiresAt: cached.expiresAt,
           }

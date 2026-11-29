@@ -473,6 +473,8 @@ export function AppResultCard({
         actualArch: downloadJob!.result!.actualArch || arch,
         isSplitArchive: Boolean(downloadJob!.result!.isSplitArchive),
         fallbackToArmv7: Boolean(downloadJob!.result!.fallbackToArmv7),
+        archWarningAr: downloadJob!.result!.archWarningAr ?? null,
+        archWarningEn: downloadJob!.result!.archWarningEn ?? null,
         fileInfo: downloadJob!.result!.fileInfo,
         fromCache: downloadJob!.result!.fromCache,
       }
@@ -492,6 +494,8 @@ export function AppResultCard({
           actualArch: app.cachedAvailable.actualArch || arch,
           isSplitArchive: Boolean(app.cachedAvailable.isSplitArchive),
           fallbackToArmv7: Boolean(app.cachedAvailable.fallbackToArmv7),
+          archWarningAr: app.cachedAvailable.archWarningAr ?? null,
+          archWarningEn: app.cachedAvailable.archWarningEn ?? null,
           fileInfo: app.cachedAvailable.fileInfo,
           fromCache: true,
         }
@@ -539,9 +543,7 @@ export function AppResultCard({
     ? `${(preparedResult.sizeBytes / (1024 * 1024)).toFixed(2)} MB`
     : '';
   const isFileVerified = Boolean(
-    fileInfo
-      ? fileInfo.packageMatched && fileInfo.archMatched
-      : isPrepared,
+    fileInfo ? fileInfo.packageMatched : isPrepared,
   );
 
   return (
@@ -815,7 +817,8 @@ export function AppResultCard({
                 <span>
                   {downloadJob.errorCode === 'FILE_TOO_LARGE' ||
                   downloadJob.errorCode === 'INSUFFICIENT_DISK_SPACE' ||
-                  downloadJob.errorCode === 'CANCELLED'
+                  downloadJob.errorCode === 'CANCELLED' ||
+                  downloadJob.errorCode === 'ARCH_UNAVAILABLE_ON_SOURCE'
                     ? lang === 'ar'
                       ? downloadJob.messageAr
                       : downloadJob.messageEn
@@ -950,10 +953,17 @@ export function AppResultCard({
                     className="notranslate mt-2.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-300 tabular-nums"
                   >
                     <span>
-                      {downloadedMb} MB
-                      {totalMb
-                        ? ` / ${downloadJob.isEstimatedTotal ? '~' : ''}${totalMb} MB`
-                        : ''}
+                      <span>{downloadedMb} MB</span>
+                      {totalMb ? (
+                        <span>{` / ${downloadJob.isEstimatedTotal ? '~' : ''}${totalMb} MB`}</span>
+                      ) : (
+                        <>
+                          {' · '}
+                          <span dir={lang === 'ar' ? 'rtl' : 'ltr'} className="font-sans text-slate-400">
+                            {lang === 'ar' ? 'الحجم المتوقع: غير معروف' : 'Expected size: Unknown'}
+                          </span>
+                        </>
+                      )}
                     </span>
                     <div className="flex items-center gap-3 text-slate-400">
                       <span className="text-blue-300">{speedMb} MB/s</span>
@@ -1091,6 +1101,21 @@ export function AppResultCard({
             <div className="mt-3 flex items-center gap-2 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2 text-xs font-semibold text-amber-200">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
               <span>{t.versionMismatchNote}</span>
+            </div>
+          )}
+
+          {(preparedResult.archWarningAr ||
+            preparedResult.archWarningEn ||
+            (fileInfo && !fileInfo.archMatched && fileInfo.libArchs.length > 0)) && (
+            <div className="mt-3 flex items-center gap-2 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2 text-xs font-semibold text-amber-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
+              <span>
+                {lang === 'ar'
+                  ? preparedResult.archWarningAr ||
+                    `المعمارية في الملف: ${fileInfo?.libArchs.join(', ')}`
+                  : preparedResult.archWarningEn ||
+                    `File architecture: ${fileInfo?.libArchs.join(', ')}`}
+              </span>
             </div>
           )}
 

@@ -15,6 +15,9 @@ export interface BundledOutput {
   filename: string;
   format: string;
   extension: 'apk' | 'xapk';
+  sizeBytes: number;
+  isValidZip: boolean;
+  zipError?: string;
   versionName: string | null;
   fileAppName: string | null;
   filePackageName: string | null;
@@ -28,6 +31,8 @@ export interface BundledOutput {
 }
 
 export interface ArchiveInspectionResult {
+  isValidZip: boolean;
+  zipError?: string;
   isXapk: boolean;
   extension: 'apk' | 'xapk';
   format: 'APK' | 'XAPK' | 'XAPK+OBB';
@@ -43,10 +48,26 @@ export interface ArchiveInspectionResult {
   libArchs: string[];
 }
 
+export interface ArchEvaluationResult {
+  isValidZip: boolean;
+  foundAbis: string[];
+  noNativeLib: boolean;
+  exactMatch: boolean;
+  hasAnyArm: boolean;
+  acceptable: boolean;
+  archWarningAr: string | null;
+  archWarningEn: string | null;
+  reason?: string;
+}
+
 export interface ArchVerificationResult {
   valid: boolean;
   foundAbis: string[];
   noNativeLib: boolean;
+  exactMatch?: boolean;
+  hasAnyArm?: boolean;
+  archWarningAr?: string | null;
+  archWarningEn?: string | null;
   reason?: string;
 }
 
@@ -223,10 +244,18 @@ export async function finalizeDownloadedArtifacts(params: {
   let splitCountHint = 1;
 
   const maxBytes = getMaxPackageBytes();
-  const xapkFile = entries.find(
-    (f) => f.toLowerCase().endsWith('.xapk') || f.toLowerCase().endsWith('.apks'),
-  );
-  if (xapkFile) {
+  const xapkCandidates = entries
+    .filter((f) => f.toLowerCase().endsWith('.xapk') || f.toLowerCase().endsWith('.apks'))
+    .sort((a, b) => {
+      try {
+        return fs.statSync(b).size - fs.statSync(a).size;
+      } catch {
+        return 0;
+      }
+    });
+
+  if (xapkCandidates.length > 0) {
+    const xapkFile = xapkCandidates[0];
     const stat = fs.statSync(xapkFile);
     if (stat.size > maxBytes) {
       throw new FileTooLargeError(stat.size, maxBytes);
@@ -295,11 +324,16 @@ export async function finalizeDownloadedArtifacts(params: {
     extension: actualExt,
   });
 
+  const finalStat = fs.statSync(producedPath);
+
   return {
     filePath: producedPath,
     filename: finalFilename,
     format: inspected.format,
     extension: actualExt,
+    sizeBytes: finalStat.size,
+    isValidZip: inspected.isValidZip,
+    zipError: inspected.zipError,
     versionName,
     fileAppName,
     filePackageName: inspected.filePackageName,
@@ -581,6 +615,29 @@ async function scanZipOnDisk(
  */
 export async function inspectArchiveContents(filePath: string): Promise<ArchiveInspectionResult> {
   try {
+    const stat = fs.statSync(filePath);
+    if (stat.size === 0) {
+      const extLower = path.extname(filePath).toLowerCase();
+      const isXapk = extLower === '.xapk' || extLower === '.apks';
+      return {
+        isValidZip: false,
+        zipError: 'Zero-byte empty file',
+        isXapk,
+        extension: isXapk ? 'xapk' : 'apk',
+        format: isXapk ? 'XAPK' : 'APK',
+        splitCount: 1,
+        includesObb: false,
+        hasManifestJson: false,
+        filePackageName: null,
+        fileAppName: null,
+        versionName: null,
+        versionCode: null,
+        minSdk: null,
+        targetSdk: null,
+        libArchs: [],
+      };
+    }
+
     const outerScan = await scanZipOnDisk(filePath, {
       extractManifest: true,
       extractManifestJson: true,
@@ -588,7 +645,8 @@ export async function inspectArchiveContents(filePath: string): Promise<ArchiveI
 
     const hasManifestJson = Boolean(outerScan.manifestJsonBuf);
     const isXapk =
-      hasManifestJson && (outerScan.innerApkEntries.length > 1 || outerScan.obbCount > 0);
+      (hasManifestJson && (outerScan.innerApkEntries.length >= 1 || outerScan.obbCount > 0)) ||
+      (!outerScan.hasRootManifest && outerScan.innerApkEntries.length > 1);
     const extension: 'apk' | 'xapk' = isXapk ? 'xapk' : 'apk';
     const format: 'APK' | 'XAPK' | 'XAPK+OBB' = isXapk
       ? outerScan.obbCount > 0
@@ -717,6 +775,7 @@ export async function inspectArchiveContents(filePath: string): Promise<ArchiveI
     }
 
     return {
+      isValidZip: true,
       isXapk,
       extension,
       format,
@@ -731,10 +790,12 @@ export async function inspectArchiveContents(filePath: string): Promise<ArchiveI
       targetSdk,
       libArchs: Array.from(abis).sort(),
     };
-  } catch {
+  } catch (err) {
     const extLower = path.extname(filePath).toLowerCase();
     const isXapk = extLower === '.xapk' || extLower === '.apks';
     return {
+      isValidZip: false,
+      zipError: err instanceof Error ? err.message : String(err),
       isXapk,
       extension: isXapk ? 'xapk' : 'apk',
       format: isXapk ? 'XAPK' : 'APK',
@@ -806,16 +867,97 @@ export function buildContentDisposition(filename: string): string {
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
 }
 
+const ARM_ABIS = new Set(['arm64-v8a', 'armeabi-v7a', 'armeabi']);
+
+export function evaluateAbisAgainstRequest(
+  foundAbis: string[],
+  requestedArch: ArchType,
+): Omit<ArchEvaluationResult, 'isValidZip'> {
+  if (foundAbis.length === 0) {
+    return {
+      foundAbis: [],
+      noNativeLib: true,
+      exactMatch: true,
+      hasAnyArm: true,
+      acceptable: true,
+      archWarningAr: null,
+      archWarningEn: null,
+    };
+  }
+
+  const sorted = [...foundAbis].sort();
+  const exactMatch =
+    sorted.includes(requestedArch) ||
+    (requestedArch === 'armeabi-v7a' && sorted.includes('armeabi'));
+  const hasAnyArm = sorted.some((abi) => ARM_ABIS.has(abi));
+
+  if (!hasAnyArm) {
+    return {
+      foundAbis: sorted,
+      noNativeLib: false,
+      exactMatch: false,
+      hasAnyArm: false,
+      acceptable: false,
+      archWarningAr: null,
+      archWarningEn: null,
+      reason: `No ARM architecture in lib/: requested ${requestedArch}, found [${sorted.join(', ')}]`,
+    };
+  }
+
+  if (exactMatch) {
+    return {
+      foundAbis: sorted,
+      noNativeLib: false,
+      exactMatch: true,
+      hasAnyArm: true,
+      acceptable: true,
+      archWarningAr: null,
+      archWarningEn: null,
+    };
+  }
+
+  const isArm64OnlyForArmv7 =
+    requestedArch === 'armeabi-v7a' && sorted.includes('arm64-v8a');
+
+  return {
+    foundAbis: sorted,
+    noNativeLib: false,
+    exactMatch: false,
+    hasAnyArm: true,
+    acceptable: true,
+    archWarningAr: isArm64OnlyForArmv7
+      ? `يعمل على أجهزة 64 بت فقط — المعمارية في الملف: ${sorted.join(', ')}`
+      : `المعمارية في الملف: ${sorted.join(', ')}`,
+    archWarningEn: isArm64OnlyForArmv7
+      ? `Works on 64-bit devices only — File architecture: ${sorted.join(', ')}`
+      : `File architecture: ${sorted.join(', ')}`,
+  };
+}
+
 /**
- * Verifies that an APK or bundled XAPK/APKS archive contains native libraries for `requestedArch`
- * inside `lib/`, OR has no `lib/` directory at all (pure Java/Kotlin app without native code).
- * Uses streaming `yauzl` central-directory scanning to avoid loading ZIP files into RAM.
+ * Evaluates archive validity and lib/ ABIs via streaming `yauzl` without loading archives into RAM.
+ * Rejects ONLY corrupt/unreadable ZIPs or archives containing ZERO ARM architectures when `lib/` exists.
  */
-export async function verifyArchiveArchitecture(
+export async function evaluateArchiveArchitecture(
   filePath: string,
   requestedArch: ArchType,
-): Promise<ArchVerificationResult> {
+): Promise<ArchEvaluationResult> {
   try {
+    const stat = fs.statSync(filePath);
+    if (stat.size === 0) {
+      return {
+        isValidZip: false,
+        foundAbis: [],
+        noNativeLib: false,
+        exactMatch: false,
+        hasAnyArm: false,
+        acceptable: false,
+        archWarningAr: null,
+        archWarningEn: null,
+        reason: 'Zero-byte empty file',
+      };
+    }
+
     const outerScan = await scanZipOnDisk(filePath, {
       extractManifest: false,
       extractManifestJson: false,
@@ -871,37 +1013,41 @@ export async function verifyArchiveArchitecture(
       }
     }
 
-    if (foundAbis.size === 0) {
-      return {
-        valid: true,
-        foundAbis: [],
-        noNativeLib: true,
-      };
-    }
-
-    const abiList = Array.from(foundAbis).sort();
-    if (foundAbis.has(requestedArch)) {
-      return {
-        valid: true,
-        foundAbis: abiList,
-        noNativeLib: false,
-      };
-    }
-
+    const evaluated = evaluateAbisAgainstRequest(Array.from(foundAbis), requestedArch);
     return {
-      valid: false,
-      foundAbis: abiList,
-      noNativeLib: false,
-      reason: `Architecture mismatch in lib/: requested ${requestedArch}, found [${abiList.join(', ')}]`,
+      isValidZip: true,
+      ...evaluated,
     };
   } catch (err) {
     return {
-      valid: false,
+      isValidZip: false,
       foundAbis: [],
       noNativeLib: false,
+      exactMatch: false,
+      hasAnyArm: false,
+      acceptable: false,
+      archWarningAr: null,
+      archWarningEn: null,
       reason: `Invalid or unreadable ZIP/APK archive: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
+}
+
+export async function verifyArchiveArchitecture(
+  filePath: string,
+  requestedArch: ArchType,
+): Promise<ArchVerificationResult> {
+  const evalRes = await evaluateArchiveArchitecture(filePath, requestedArch);
+  return {
+    valid: evalRes.acceptable,
+    foundAbis: evalRes.foundAbis,
+    noNativeLib: evalRes.noNativeLib,
+    exactMatch: evalRes.exactMatch,
+    hasAnyArm: evalRes.hasAnyArm,
+    archWarningAr: evalRes.archWarningAr,
+    archWarningEn: evalRes.archWarningEn,
+    reason: evalRes.reason,
+  };
 }
 
 function readDerElement(buf: Buffer, offset: number): {

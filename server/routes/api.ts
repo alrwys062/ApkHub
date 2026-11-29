@@ -34,6 +34,7 @@ import { getProvidersAvailability } from '../providers/registry.ts';
 import { hasGooglePlayCredentials } from '../providers/googlePlayApkeepProvider.ts';
 import { AppNotFoundError, lookupAppMetadata, PaidAppError } from '../services/playMetadata.ts';
 import { searchPlayApps } from '../services/playSearch.ts';
+import { getLastRejectedFile } from '../utils/rejectedFile.ts';
 import {
   buildInsufficientDiskJobEvent,
   cancelDownloadJob,
@@ -878,6 +879,7 @@ export function createApiRouter(): express.Router {
       brokenSourceReports: store.brokenSourceReports,
       brokenSourceSummary: getBrokenSourceSummary(),
       cacheEntries: cacheInfo.entries,
+      lastRejectedFile: getLastRejectedFile()?.info ?? null,
       cacheSettings: store.cacheSettings,
       proxies: {
         defaultProxy: store.proxies.defaultProxy,
@@ -885,6 +887,45 @@ export function createApiRouter(): express.Router {
         envOverrides,
       },
     });
+  });
+
+  router.get('/admin/rejected-file/download', requireAdmin, (req, res) => {
+    const found = getLastRejectedFile();
+    if (!found) {
+      res.status(404).json({ error: 'No rejected file retained or 10-minute expiry elapsed.' });
+      return;
+    }
+
+    const { info, filePath } = found;
+    let fileSize = info.sizeBytes;
+    try {
+      fileSize = fs.statSync(filePath).size;
+    } catch {
+      res.status(404).json({ error: 'Rejected file no longer exists on disk.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', buildContentDisposition(info.filename));
+    res.setHeader('Content-Length', String(fileSize));
+
+    if (req.method === 'HEAD' || fileSize === 0) {
+      res.end();
+      return;
+    }
+
+    const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
+    stream.on('error', (err) => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Failed to stream rejected file.' });
+      } else {
+        res.destroy(err);
+      }
+    });
+    res.on('close', () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    stream.pipe(res);
   });
 
   router.patch('/admin/providers/:id', requireAdmin, (req, res) => {

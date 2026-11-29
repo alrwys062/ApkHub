@@ -15,12 +15,13 @@ import {
 import { PROVIDERS_MAP } from '../providers/registry.ts';
 import {
   buildFileAnalysisMetadata,
+  evaluateArchiveArchitecture,
   extractApkSigningCertSha256,
   inspectArchiveContents,
   summarizeSingleLineError,
-  verifyArchiveArchitecture,
 } from '../utils/bundler.ts';
 import { getApkeepMaxDurationMs } from '../utils/apkeepRunner.ts';
+import { saveLastRejectedFile } from '../utils/rejectedFile.ts';
 import {
   checkRequiredDiskSpace,
   getMaxPackageBytes,
@@ -32,7 +33,6 @@ import { resolveConfinedPath, resolveProxyUrlForCountry } from '../utils/validat
 
 const SLOW_SPEED_THRESHOLD_BYTES = 1024 * 1024; // 1 MB/s
 const SLOW_DURATION_MS = 30_000; // 30 seconds
-const LARGE_FILE_WARNING_BYTES = 150 * 1024 * 1024; // 150 MB
 
 export interface StartDownloadParams {
   packageId: string;
@@ -373,6 +373,8 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
           preferredFormat: cached.preferredFormat || params.preferredFormat,
           isSplitArchive,
           fallbackToArmv7: Boolean(cached.fallbackToArmv7),
+          archWarningAr: cached.archWarningAr ?? null,
+          archWarningEn: cached.archWarningEn ?? null,
           fileInfo,
           fromCache: true,
           expiresAt: cached.expiresAt,
@@ -428,20 +430,15 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
     const proxyUrl = resolveProxyUrlForCountry(params.country, store.proxies);
     const triedProviders: string[] = [];
     const providerErrors: string[] = [];
+    let onlyNonArmAbis: string[] = [];
     const maxPackageBytes = getMaxPackageBytes();
     const maxLimitMb = Math.round(maxPackageBytes / (1024 * 1024));
     const apkeepCapMs = getApkeepMaxDurationMs();
     const apkeepCapMin = Math.round(apkeepCapMs / 60_000);
-    const estStoreBytes =
-      typeof params.estimatedSizeBytes === 'number' && params.estimatedSizeBytes > 0
-        ? params.estimatedSizeBytes
-        : null;
 
     let slowSpeedSinceAt: number | null = null;
-    let slowDownloadWarning = Boolean(estStoreBytes && estStoreBytes > LARGE_FILE_WARNING_BYTES);
-    let slowReason: 'slow_speed' | 'large_file' | undefined = slowDownloadWarning
-      ? 'large_file'
-      : undefined;
+    let slowDownloadWarning = false;
+    let slowReason: 'slow_speed' | undefined = undefined;
     let lastStalledNoticeAr: string | undefined;
     let lastStalledNoticeEn: string | undefined;
 
@@ -485,8 +482,8 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
         status: 'fetching',
         percent: 0,
         downloadedBytes: 0,
-        totalBytes: estStoreBytes,
-        isEstimatedTotal: Boolean(estStoreBytes),
+        totalBytes: null,
+        isEstimatedTotal: false,
         speedBytesPerSec: 0,
         startedAt,
         slowDownloadWarning,
@@ -540,30 +537,20 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
               const downloadedBytes = metrics?.downloadedBytes ?? 0;
               const upstreamTotal =
                 metrics?.totalBytes && metrics.totalBytes > 0 ? metrics.totalBytes : null;
-              const resolvedTotal = upstreamTotal ?? estStoreBytes ?? null;
-              const isEstimatedTotal = !upstreamTotal && Boolean(estStoreBytes);
               const speed = metrics?.speedBytesPerSec;
 
               const computedPercent = upstreamTotal
                 ? Math.min(99, Math.max(0, Math.round((downloadedBytes / upstreamTotal) * 100)))
-                : estStoreBytes
-                  ? Math.min(99, Math.max(0, Math.round((downloadedBytes / estStoreBytes) * 100)))
-                  : 0;
+                : 0;
 
               const nowMs = Date.now();
-              if (
-                downloadedBytes > LARGE_FILE_WARNING_BYTES ||
-                (resolvedTotal !== null && resolvedTotal > LARGE_FILE_WARNING_BYTES)
-              ) {
-                slowDownloadWarning = true;
-                slowReason = 'large_file';
-              } else if (typeof speed === 'number' && downloadedBytes > 0) {
+              if (typeof speed === 'number' && downloadedBytes > 0) {
                 if (speed < SLOW_SPEED_THRESHOLD_BYTES) {
                   if (slowSpeedSinceAt === null) {
                     slowSpeedSinceAt = nowMs;
                   } else if (nowMs - slowSpeedSinceAt >= SLOW_DURATION_MS) {
                     slowDownloadWarning = true;
-                    slowReason = slowReason || 'slow_speed';
+                    slowReason = 'slow_speed';
                   }
                 } else {
                   slowSpeedSinceAt = null;
@@ -576,8 +563,8 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
                 status: 'fetching',
                 percent: computedPercent,
                 downloadedBytes,
-                totalBytes: resolvedTotal,
-                isEstimatedTotal,
+                totalBytes: upstreamTotal,
+                isEstimatedTotal: false,
                 speedBytesPerSec: speed,
                 startedAt,
                 slowDownloadWarning,
@@ -681,7 +668,27 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
           return;
         }
 
-        const expectedArch = result.fallbackToArmv7 ? 'armeabi-v7a' : params.arch;
+        const expectedArch = result.actualArch || params.arch;
+
+        // Reject zero-byte file
+        if (fileStat.size === 0) {
+          const zeroReason = `[ZERO SIZE] ${provider.name}: Downloaded file has 0 bytes`;
+          providerErrors.push(zeroReason);
+          await saveLastRejectedFile({
+            sourceFilePath: result.filePath,
+            filename: result.filename,
+            packageId: params.packageId,
+            reason: zeroReason,
+            source: provider.id,
+          });
+          appendLog({
+            level: 'warn',
+            source: `provider:${provider.id}`,
+            packageId: params.packageId,
+            message: zeroReason,
+          });
+          continue;
+        }
 
         logStageMemory('analyzing', 'start', params.packageId, jobId);
         emitJobEvent(jobId, {
@@ -703,17 +710,47 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
         });
 
         const inspected = await inspectArchiveContents(result.filePath);
+
+        // 1. Reject corrupt / invalid ZIP
+        if (!inspected.isValidZip) {
+          logStageMemory('analyzing', 'end', params.packageId, jobId);
+          const corruptReason = `[CORRUPT ZIP] ${provider.name}: ${inspected.zipError || 'Unreadable APK/XAPK ZIP archive'}`;
+          providerErrors.push(corruptReason);
+          await saveLastRejectedFile({
+            sourceFilePath: result.filePath,
+            filename: result.filename,
+            packageId: params.packageId,
+            reason: corruptReason,
+            source: provider.id,
+          });
+          appendLog({
+            level: 'warn',
+            source: `provider:${provider.id}`,
+            packageId: params.packageId,
+            message: corruptReason,
+          });
+          continue;
+        }
+
         const fileInfo = buildFileAnalysisMetadata({
           inspected,
           expectedPackageId: params.packageId,
           expectedArch,
         });
 
-        // 1. Mandatory package name verification from extracted file metadata
+        // 2. Reject package mismatch
         if (!fileInfo.packageMatched) {
           logStageMemory('analyzing', 'end', params.packageId, jobId);
           const pkgReason = `[PACKAGE MISMATCH] ${provider.name}: expected "${params.packageId}", got "${inspected.filePackageName || 'unknown'}"`;
           providerErrors.push(pkgReason);
+          await saveLastRejectedFile({
+            sourceFilePath: result.filePath,
+            filename: result.filename,
+            packageId: params.packageId,
+            reason: pkgReason,
+            source: provider.id,
+            libArchs: inspected.libArchs,
+          });
           appendLog({
             level: 'warn',
             source: `provider:${provider.id}`,
@@ -723,12 +760,23 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
           continue;
         }
 
-        // 2. Mandatory lib/ architecture verification
-        const archCheck = await verifyArchiveArchitecture(result.filePath, expectedArch);
-        if (!archCheck.valid || !fileInfo.archMatched) {
+        // 3. Evaluate lib/ architectures: reject ONLY if zero ARM architectures exist
+        const archEval = await evaluateArchiveArchitecture(result.filePath, params.arch);
+        if (!archEval.acceptable || !archEval.hasAnyArm) {
           logStageMemory('analyzing', 'end', params.packageId, jobId);
-          const mismatchReason = `[ARCH MISMATCH] ${provider.name}: ${archCheck.reason || `requested ${expectedArch}, found [${fileInfo.libArchs.join(', ')}]`}`;
+          const mismatchReason = `[NON-ARM ONLY] ${provider.name}: ${archEval.reason || `found [${archEval.foundAbis.join(', ')}]`}`;
+          if (archEval.foundAbis.length > 0) {
+            onlyNonArmAbis = archEval.foundAbis;
+          }
           providerErrors.push(mismatchReason);
+          await saveLastRejectedFile({
+            sourceFilePath: result.filePath,
+            filename: result.filename,
+            packageId: params.packageId,
+            reason: mismatchReason,
+            source: provider.id,
+            libArchs: archEval.foundAbis,
+          });
           appendLog({
             level: 'warn',
             source: `provider:${provider.id}`,
@@ -737,6 +785,9 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
           });
           continue;
         }
+
+        const archWarningAr = result.archWarningAr ?? archEval.archWarningAr ?? null;
+        const archWarningEn = result.archWarningEn ?? archEval.archWarningEn ?? null;
 
         const resolvedVersion =
           sanitizeVersionForFilename(inspected.versionName) ||
@@ -774,6 +825,8 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
           certSha256,
           isSplitArchive,
           fallbackToArmv7: Boolean(result.fallbackToArmv7),
+          archWarningAr,
+          archWarningEn,
           fileInfo,
           includesObb: inspected.includesObb || Boolean(result.includesObb),
           splitCount: Math.max(inspected.splitCount, result.splitCount || 1),
@@ -790,10 +843,10 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
         const avgSpeedMbStr = (avgSpeedBytesPerSec / (1024 * 1024)).toFixed(2);
 
         appendLog({
-          level: result.fallbackToArmv7 || isSplitArchive ? 'warn' : 'info',
+          level: archWarningEn || isSplitArchive ? 'warn' : 'info',
           source: `download:${resolvedSource}`,
           packageId: params.packageId,
-          message: `Requested arch: ${params.arch} | Downloaded arch: ${expectedArch} | Verified pkg: ${fileInfo.filePackageName} (v${fileInfo.versionName || '?'} / ${fileInfo.versionCode || '?'}) | Actual file: ${cachedEntry.filename} (${cachedEntry.format}, ${sizeMbStr} MB in ${durationSecStr}s @ ${avgSpeedMbStr} MB/s)${result.fallbackToArmv7 ? ' [fallback armeabi-v7a for standard APK]' : ''}${isSplitArchive ? ' [split XAPK archive]' : ''}`,
+          message: `Requested arch: ${params.arch} | File libArchs: [${archEval.foundAbis.join(', ') || 'none (no lib/)'}] | Verified pkg: ${fileInfo.filePackageName} (v${fileInfo.versionName || '?'} / ${fileInfo.versionCode || '?'}) | Final file: ${cachedEntry.filename} (${cachedEntry.format}, ${sizeMbStr} MB in ${durationSecStr}s @ ${avgSpeedMbStr} MB/s)${archWarningEn ? ` | Warning: ${archWarningEn}` : ''}${isSplitArchive ? ' [split XAPK archive]' : ''}`,
         });
 
         appendDownloadLog({
@@ -842,6 +895,8 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
             preferredFormat: params.preferredFormat,
             isSplitArchive,
             fallbackToArmv7: Boolean(result.fallbackToArmv7),
+            archWarningAr,
+            archWarningEn,
             fileInfo,
             fromCache: false,
             expiresAt: cachedEntry.expiresAt,
@@ -852,6 +907,10 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
 
         scheduleJobCleanup(jobId);
         return;
+      }
+
+      if ('onlyAvailableArchs' in result && Array.isArray(result.onlyAvailableArchs) && result.onlyAvailableArchs.length > 0) {
+        onlyNonArmAbis = result.onlyAvailableArchs;
       }
 
       const rawErr = summarizeSingleLineError(result.error || 'Unknown provider failure');
@@ -893,6 +952,8 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
       message: `All enabled providers failed for ${params.packageId} — ${summaryError}`,
     });
 
+    const archUnavailableText = onlyNonArmAbis.length > 0 ? onlyNonArmAbis.join(', ') : '';
+
     emitJobEvent(jobId, {
       jobId,
       packageId: params.packageId,
@@ -904,9 +965,13 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
       stageLabelAr: 'فشل',
       stageLabelEn: 'Failed',
       triedProviders,
-      messageAr: 'تعذّر التحميل المباشر، حمّل من هذه المصادر',
-      messageEn: 'Direct download failed, download from these sources',
-      errorCode: 'PROVIDERS_EXHAUSTED',
+      messageAr: archUnavailableText
+        ? `المتوفر على هذا المصدر لمعمارية ${archUnavailableText} فقط`
+        : 'تعذّر التحميل المباشر، حمّل من هذه المصادر',
+      messageEn: archUnavailableText
+        ? `Available on this source for architecture ${archUnavailableText} only`
+        : 'Direct download failed, download from these sources',
+      errorCode: archUnavailableText ? 'ARCH_UNAVAILABLE_ON_SOURCE' : 'PROVIDERS_EXHAUSTED',
     });
   } catch (err) {
     if (cancelledJobs.has(jobId)) {

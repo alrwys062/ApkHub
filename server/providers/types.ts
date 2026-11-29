@@ -35,6 +35,9 @@ export interface ProviderDownloadResult {
   actualArch?: ArchType;
   isSplitArchive?: boolean;
   fallbackToArmv7?: boolean;
+  archWarningAr?: string | null;
+  archWarningEn?: string | null;
+  onlyAvailableArchs?: string[];
   includesObb?: boolean;
   splitCount?: number;
   fileTooLarge?: boolean;
