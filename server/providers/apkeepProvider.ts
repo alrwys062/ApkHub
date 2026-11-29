@@ -16,6 +16,7 @@ import {
   runCommandWithActivityTimeout,
 } from '../utils/apkeepRunner.ts';
 import { checkFdroidPackageExists } from '../utils/fdroid.ts';
+import { FileTooLargeError } from '../utils/streaming.ts';
 import { createProxyDispatcher } from '../utils/validation.ts';
 
 const execFileAsync = promisify(execFile);
@@ -93,7 +94,7 @@ async function runApkeepAttempt(params: {
   outDir: string;
   childEnv: NodeJS.ProcessEnv;
   archOverride?: ArchType;
-}): Promise<{ ok: boolean; stdout?: string; error?: string; timedOut?: boolean }> {
+}): Promise<{ ok: boolean; stdout?: string; error?: string; timedOut?: boolean; fileTooLarge?: boolean }> {
   const { source, ctx, outDir, childEnv, archOverride } = params;
   const targetArch = archOverride || ctx.arch;
   fs.rmSync(outDir, { recursive: true, force: true });
@@ -160,9 +161,10 @@ export const apkeepProvider: ApkProvider = {
       // Pre-check F-Droid API via HEAD request before invoking apkeep -d f-droid
       if (source === 'f-droid') {
         ctx.onProgress(
-          45,
+          0,
           'جاري التحقق من وجود الحزمة في فهرس F-Droid...',
           'Checking F-Droid index via HEAD request...',
+          { downloadedBytes: 0, totalBytes: null },
         );
         const fdroidHead = await checkFdroidPackageExists(ctx.packageId, dispatcher, ctx.signal);
         if (!fdroidHead.exists) {
@@ -174,17 +176,27 @@ export const apkeepProvider: ApkProvider = {
       }
 
       ctx.onProgress(
-        18 + i * 25,
+        0,
         source === 'apk-pure'
-          ? 'جاري التحميل عبر apkeep (apk-pure)...'
-          : 'جاري المحاولة عبر apkeep (f-droid)...',
+          ? 'جلب عبر apkeep (apk-pure)...'
+          : 'جلب عبر apkeep (f-droid)...',
         source === 'apk-pure'
-          ? 'Downloading via apkeep (apk-pure, activity-based timeout)...'
-          : 'Downloading via apkeep (f-droid)...',
+          ? 'Fetching via apkeep (apk-pure)...'
+          : 'Fetching via apkeep (f-droid)...',
+        { downloadedBytes: 0, totalBytes: null },
       );
 
       const sourceDir = path.join(ctx.workDir, source);
       let attempt = await runApkeepAttempt({ source, ctx, outDir: sourceDir, childEnv });
+
+      if (attempt.fileTooLarge) {
+        fs.rmSync(sourceDir, { recursive: true, force: true });
+        return {
+          success: false,
+          fileTooLarge: true,
+          error: attempt.error,
+        };
+      }
 
       // Retry f-droid once if extraction fails with "could not be extracted"
       if (
@@ -195,11 +207,20 @@ export const apkeepProvider: ApkProvider = {
         /could not be extracted/i.test(attempt.error || '')
       ) {
         ctx.onProgress(
-          48,
+          0,
           'إعادة محاولة f-droid مرة واحدة بعد خطأ الاستخراج...',
           'Retrying f-droid once after extraction error...',
+          { downloadedBytes: 0, totalBytes: null },
         );
         attempt = await runApkeepAttempt({ source, ctx, outDir: sourceDir, childEnv });
+        if (attempt.fileTooLarge) {
+          fs.rmSync(sourceDir, { recursive: true, force: true });
+          return {
+            success: false,
+            fileTooLarge: true,
+            error: attempt.error,
+          };
+        }
       }
 
       if (!attempt.ok) {
@@ -213,13 +234,26 @@ export const apkeepProvider: ApkProvider = {
         ctx.packageId,
       );
 
-      const bundled = await finalizeDownloadedArtifacts({
-        packageId: ctx.packageId,
-        appTitle: ctx.appTitle,
-        workDir: sourceDir,
-        preferredFormat: ctx.preferredFormat,
-        reportedVersion,
-      });
+      let bundled;
+      try {
+        bundled = await finalizeDownloadedArtifacts({
+          packageId: ctx.packageId,
+          appTitle: ctx.appTitle,
+          workDir: sourceDir,
+          preferredFormat: ctx.preferredFormat,
+          reportedVersion,
+        });
+      } catch (err) {
+        if (err instanceof FileTooLargeError) {
+          fs.rmSync(sourceDir, { recursive: true, force: true });
+          return {
+            success: false,
+            fileTooLarge: true,
+            error: err.message,
+          };
+        }
+        throw err;
+      }
 
       if (!bundled) {
         subErrors.push(`${source}: completed without APK/XAPK output`);
@@ -266,9 +300,10 @@ export const apkeepProvider: ApkProvider = {
 
         if (source === 'apk-pure' && ctx.arch !== 'armeabi-v7a' && !ctx.signal.aborted) {
           ctx.onProgress(
-            35,
+            0,
             'الملف الناتج مقسّم (XAPK)، جاري تجربة armeabi-v7a كبديل للحصول على APK قياسي...',
             'Downloaded file is split XAPK; trying armeabi-v7a fallback for a single APK...',
+            { downloadedBytes: 0, totalBytes: null },
           );
 
           const armv7Dir = path.join(ctx.workDir, 'apk-pure-armv7');
@@ -280,19 +315,41 @@ export const apkeepProvider: ApkProvider = {
             archOverride: 'armeabi-v7a',
           });
 
+          if (armv7Attempt.fileTooLarge) {
+            fs.rmSync(armv7Dir, { recursive: true, force: true });
+            return {
+              success: false,
+              fileTooLarge: true,
+              error: armv7Attempt.error,
+            };
+          }
+
           if (armv7Attempt.ok) {
             const armv7Ver = extractVersionFromApkeepOutput(
               armv7Attempt.stdout || '',
               armv7Dir,
               ctx.packageId,
             );
-            const armv7Bundled = await finalizeDownloadedArtifacts({
-              packageId: ctx.packageId,
-              appTitle: ctx.appTitle,
-              workDir: armv7Dir,
-              preferredFormat: 'apk',
-              reportedVersion: armv7Ver,
-            });
+            let armv7Bundled = null;
+            try {
+              armv7Bundled = await finalizeDownloadedArtifacts({
+                packageId: ctx.packageId,
+                appTitle: ctx.appTitle,
+                workDir: armv7Dir,
+                preferredFormat: 'apk',
+                reportedVersion: armv7Ver,
+              });
+            } catch (err) {
+              if (err instanceof FileTooLargeError) {
+                fs.rmSync(armv7Dir, { recursive: true, force: true });
+                return {
+                  success: false,
+                  fileTooLarge: true,
+                  error: err.message,
+                };
+              }
+              throw err;
+            }
 
             if (
               armv7Bundled &&

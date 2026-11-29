@@ -8,6 +8,7 @@ import {
   hasApkeepBinary,
   runCommandWithActivityTimeout,
 } from '../utils/apkeepRunner.ts';
+import { FileTooLargeError } from '../utils/streaming.ts';
 
 export function hasGooglePlayCredentials(): boolean {
   return Boolean(
@@ -58,9 +59,10 @@ export const googlePlayApkeepProvider: ApkProvider = {
     }
 
     ctx.onProgress(
-      55,
-      'جاري السحب المباشر من Google Play عبر apkeep...',
-      'Downloading directly from Google Play via apkeep...',
+      0,
+      'جلب مباشر من Google Play عبر apkeep...',
+      'Fetching directly from Google Play via apkeep...',
+      { downloadedBytes: 0, totalBytes: null },
     );
 
     const attempt = await runCommandWithActivityTimeout({
@@ -75,6 +77,15 @@ export const googlePlayApkeepProvider: ApkProvider = {
       onProgress: ctx.onProgress,
     });
 
+    if (attempt.fileTooLarge) {
+      fs.rmSync(outDir, { recursive: true, force: true });
+      return {
+        success: false,
+        fileTooLarge: true,
+        error: attempt.error,
+      };
+    }
+
     if (!attempt.ok) {
       return {
         success: false,
@@ -82,12 +93,25 @@ export const googlePlayApkeepProvider: ApkProvider = {
       };
     }
 
-    const bundled = await finalizeDownloadedArtifacts({
-      packageId: ctx.packageId,
-      appTitle: ctx.appTitle,
-      workDir: outDir,
-      preferredFormat: ctx.preferredFormat,
-    });
+    let bundled;
+    try {
+      bundled = await finalizeDownloadedArtifacts({
+        packageId: ctx.packageId,
+        appTitle: ctx.appTitle,
+        workDir: outDir,
+        preferredFormat: ctx.preferredFormat,
+      });
+    } catch (err) {
+      if (err instanceof FileTooLargeError) {
+        fs.rmSync(outDir, { recursive: true, force: true });
+        return {
+          success: false,
+          fileTooLarge: true,
+          error: err.message,
+        };
+      }
+      throw err;
+    }
 
     if (!bundled) {
       return {

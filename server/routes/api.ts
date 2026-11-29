@@ -432,6 +432,17 @@ export function createApiRouter(): express.Router {
     res.json({ job });
   });
 
+  router.get('/download/status/:jobId', (req, res) => {
+    const jobId = String(req.params.jobId || '').trim();
+    const record = getJobRecord(jobId);
+    if (!record) {
+      res.status(404).json({ error: 'Download job not found or expired.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ job: record.latestEvent });
+  });
+
   router.get('/download/progress/:jobId', (req, res) => {
     const jobId = String(req.params.jobId || '').trim();
     const record = getJobRecord(jobId);
@@ -492,7 +503,19 @@ export function createApiRouter(): express.Router {
     res.setHeader('Content-Length', String(entry.sizeBytes));
     res.setHeader('X-File-SHA256', entry.sha256);
 
-    const stream = fs.createReadStream(filePath);
+    const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
+    stream.on('error', (err) => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Failed to read cached file stream.' });
+      } else {
+        res.destroy(err);
+      }
+    });
+    res.on('close', () => {
+      if (!stream.destroyed) {
+        stream.destroy();
+      }
+    });
     stream.pipe(res);
   });
 

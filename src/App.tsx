@@ -71,12 +71,24 @@ export default function App() {
 
   const [downloadJob, setDownloadJob] = useState<DownloadJobEvent | null>(null);
   const [isDownloading, setIsDownloading] = useState(false);
-  const eventSourceRef = useRef<EventSource | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
 
   const [reportTargetPkg, setReportTargetPkg] = useState<string | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(null);
 
   const t = TRANSLATIONS[lang];
+
+  const stopDownloadPolling = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (pollAbortRef.current) {
+      pollAbortRef.current.abort();
+      pollAbortRef.current = null;
+    }
+  };
 
   // Sync HTML dir & lang attributes for RTL Arabic / LTR English
   useEffect(() => {
@@ -108,9 +120,7 @@ export default function App() {
 
   useEffect(() => {
     return () => {
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-      }
+      stopDownloadPolling();
       if (searchAbortRef.current) {
         searchAbortRef.current.abort();
       }
@@ -129,10 +139,7 @@ export default function App() {
     const controller = new AbortController();
     searchAbortRef.current = controller;
 
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-      eventSourceRef.current = null;
-    }
+    stopDownloadPolling();
 
     setAppMeta(null);
     setLookupError(null);
@@ -204,10 +211,7 @@ export default function App() {
     if (searchAbortRef.current) {
       searchAbortRef.current.abort();
     }
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-      eventSourceRef.current = null;
-    }
+    stopDownloadPolling();
     setSearchLoading(false);
     setSearchError(null);
     setSearchResults(null);
@@ -276,19 +280,21 @@ export default function App() {
 
   const handleStartDownload = async () => {
     if (!appMeta) return;
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-    }
+    stopDownloadPolling();
 
     setIsDownloading(true);
     setDownloadJob({
       jobId: 'pending',
       packageId: appMeta.packageId,
       status: 'queued',
-      percent: 5,
+      percent: 0,
+      downloadedBytes: 0,
+      totalBytes: null,
+      stageLabelAr: 'في الانتظار',
+      stageLabelEn: 'Queued',
       triedProviders: [],
-      messageAr: 'جاري بدء مهمة التحميل على الخادم...',
-      messageEn: 'Starting download pipeline on server...',
+      messageAr: 'في الانتظار لبدء التجهيز...',
+      messageEn: 'Queued to start preparation...',
     });
 
     try {
@@ -314,7 +320,9 @@ export default function App() {
           jobId: 'error',
           packageId: appMeta.packageId,
           status: 'failed',
-          percent: 100,
+          percent: 0,
+          stageLabelAr: 'فشل',
+          stageLabelEn: 'Failed',
           triedProviders: [],
           messageAr: data.error || 'فشل بدء التحميل.',
           messageEn: data.error || 'Failed to start download.',
@@ -323,34 +331,78 @@ export default function App() {
       }
 
       setDownloadJob(data.job);
+      if (data.job.status === 'completed' || data.job.status === 'failed') {
+        setIsDownloading(false);
+        return;
+      }
 
-      const es = new EventSource(`/api/download/progress/${encodeURIComponent(data.job.jobId)}`);
-      eventSourceRef.current = es;
+      const activeJobId = data.job.jobId;
+      let consecutiveFailures = 0;
 
-      es.onmessage = (evt) => {
+      const pollOnce = async () => {
+        if (pollAbortRef.current) {
+          pollAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        pollAbortRef.current = controller;
+
         try {
-          const parsed = JSON.parse(evt.data) as DownloadJobEvent;
-          setDownloadJob(parsed);
-          if (parsed.status === 'completed' || parsed.status === 'failed') {
-            setIsDownloading(false);
-            es.close();
+          const statusRes = await fetch(
+            `/api/download/status/${encodeURIComponent(activeJobId)}`,
+            { signal: controller.signal, cache: 'no-store' },
+          );
+          if (!statusRes.ok) {
+            consecutiveFailures += 1;
+            if (statusRes.status === 404 || consecutiveFailures >= 5) {
+              stopDownloadPolling();
+              setIsDownloading(false);
+              setDownloadJob((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      status: 'failed',
+                      stageLabelAr: 'فشل',
+                      stageLabelEn: 'Failed',
+                      messageAr: 'انتهت صلاحية مهمة التحميل أو تعذّر متابعة الحالة.',
+                      messageEn: 'Download job expired or status polling failed.',
+                    }
+                  : null,
+              );
+            }
+            return;
           }
-        } catch {
-          // ignore malformed event
+
+          consecutiveFailures = 0;
+          const payload = (await statusRes.json()) as { job?: DownloadJobEvent };
+          if (payload.job) {
+            setDownloadJob(payload.job);
+            if (payload.job.status === 'completed' || payload.job.status === 'failed') {
+              stopDownloadPolling();
+              setIsDownloading(false);
+            }
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= 5) {
+            stopDownloadPolling();
+            setIsDownloading(false);
+          }
         }
       };
 
-      es.onerror = () => {
-        setIsDownloading(false);
-        es.close();
-      };
+      pollTimerRef.current = window.setInterval(() => {
+        void pollOnce();
+      }, 2000);
     } catch {
       setIsDownloading(false);
       setDownloadJob({
         jobId: 'net-err',
         packageId: appMeta.packageId,
         status: 'failed',
-        percent: 100,
+        percent: 0,
+        stageLabelAr: 'فشل',
+        stageLabelEn: 'Failed',
         triedProviders: [],
         messageAr: 'تعذر الاتصال بخادم التحميل.',
         messageEn: 'Failed to reach download server.',

@@ -2,27 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { createRequire } from 'node:module';
-import AdmZip from 'adm-zip';
-import JSZip from 'jszip';
+import type { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import yauzl from 'yauzl';
+import yazl from 'yazl';
 import type { ArchType, FileAnalysisMetadata } from '../../shared/types.ts';
 import { buildDownloadFilename, sanitizeVersionForFilename } from '../../shared/filename.ts';
-
-const require = createRequire(import.meta.url);
-const AppInfoParser = require('app-info-parser') as new (file: string) => {
-  parse(): Promise<{
-    package?: string;
-    versionName?: string;
-    versionCode?: number | string;
-    usesSdk?: {
-      minSdkVersion?: number | string;
-      targetSdkVersion?: number | string;
-    };
-    application?: {
-      label?: string | string[];
-    };
-  }>;
-};
+import { FileTooLargeError, MAX_PACKAGE_BYTES } from './streaming.ts';
 
 export interface BundledOutput {
   filePath: string;
@@ -64,11 +50,145 @@ export interface ArchVerificationResult {
   reason?: string;
 }
 
+function openZipDisk(filePath: string): Promise<yauzl.ZipFile> {
+  return new Promise((resolve, reject) => {
+    yauzl.open(filePath, { lazyEntries: true, autoClose: false }, (err, zipfile) => {
+      if (err || !zipfile) {
+        reject(err || new Error('Failed to open ZIP archive'));
+        return;
+      }
+      resolve(zipfile);
+    });
+  });
+}
+
+function openEntryStream(zipfile: yauzl.ZipFile, entry: yauzl.Entry): Promise<Readable> {
+  return new Promise((resolve, reject) => {
+    zipfile.openReadStream(entry, (err, stream) => {
+      if (err || !stream) {
+        reject(err || new Error(`Failed to open entry stream: ${entry.fileName}`));
+        return;
+      }
+      resolve(stream);
+    });
+  });
+}
+
+function readSmallEntryBuffer(
+  zipfile: yauzl.ZipFile,
+  entry: yauzl.Entry,
+  maxBytes = 4 * 1024 * 1024,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    zipfile.openReadStream(entry, (err, stream) => {
+      if (err || !stream) {
+        reject(err || new Error(`Failed to read entry: ${entry.fileName}`));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      stream.on('data', (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          stream.destroy(new Error(`Entry ${entry.fileName} exceeds ${maxBytes} bytes`));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      stream.on('end', () => resolve(Buffer.concat(chunks)));
+      stream.on('error', reject);
+    });
+  });
+}
+
+async function streamEntryToTempFile(
+  zipfile: yauzl.ZipFile,
+  entry: yauzl.Entry,
+  destPath: string,
+): Promise<void> {
+  const stream = await openEntryStream(zipfile, entry);
+  await pipeline(stream, fs.createWriteStream(destPath, { highWaterMark: 64 * 1024 }));
+}
+
+async function bundleSplitArtifactsStreaming(params: {
+  apkFiles: string[];
+  obbFiles: string[];
+  packageId: string;
+  appTitle: string;
+  reportedVersion?: string | null;
+  outPath: string;
+}): Promise<{ splitCount: number; includesObb: boolean }> {
+  const { apkFiles, obbFiles, packageId, appTitle, reportedVersion, outPath } = params;
+  const totalInputBytes = [...apkFiles, ...obbFiles].reduce((sum, f) => {
+    try {
+      return sum + fs.statSync(f).size;
+    } catch {
+      return sum;
+    }
+  }, 0);
+
+  if (totalInputBytes > MAX_PACKAGE_BYTES) {
+    throw new FileTooLargeError(totalInputBytes, MAX_PACKAGE_BYTES);
+  }
+
+  const zip = new yazl.ZipFile();
+  const splitManifest: Array<{ file: string; id: string }> = [];
+
+  for (let i = 0; i < apkFiles.length; i += 1) {
+    const apkPath = apkFiles[i];
+    const baseName = path.basename(apkPath);
+    zip.addFile(apkPath, baseName, { compress: false });
+    splitManifest.push({
+      file: baseName,
+      id: i === 0 ? 'base' : baseName.replace(/\.apk$/i, ''),
+    });
+  }
+
+  const expansions: Array<{ file: string; install_location: string; install_path: string }> = [];
+  for (const obbPath of obbFiles) {
+    const baseName = path.basename(obbPath);
+    const installPath = `Android/obb/${packageId}/${baseName}`;
+    zip.addFile(obbPath, installPath, { compress: false });
+    expansions.push({
+      file: installPath,
+      install_location: 'EXTERNAL_STORAGE',
+      install_path: installPath,
+    });
+  }
+
+  const manifest: Record<string, unknown> = {
+    xapk_version: 2,
+    package_name: packageId,
+    name: appTitle || packageId,
+    split_apks: splitManifest,
+    ...(expansions.length > 0 ? { expansions } : {}),
+  };
+  const cleanReported = sanitizeVersionForFilename(reportedVersion);
+  if (cleanReported) {
+    manifest.version_name = cleanReported;
+  }
+
+  zip.addBuffer(Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'), 'manifest.json', {
+    compress: false,
+  });
+  zip.end();
+
+  await pipeline(zip.outputStream, fs.createWriteStream(outPath, { highWaterMark: 64 * 1024 }));
+  const outStat = fs.statSync(outPath);
+  if (outStat.size > MAX_PACKAGE_BYTES) {
+    fs.rmSync(outPath, { force: true });
+    throw new FileTooLargeError(outStat.size, MAX_PACKAGE_BYTES);
+  }
+
+  return {
+    splitCount: apkFiles.length,
+    includesObb: obbFiles.length > 0,
+  };
+}
+
 /**
- * Inspects files produced by a provider in `workDir`.
- * Uses lightweight central-directory inspection (`adm-zip` + `app-info-parser`) to determine
- * actual format (`.apk` vs `.xapk`), extract `package`, `versionName`, `versionCode`, `minSdk`,
- * `targetSdk`, app label, and `lib/` architectures, and builds the standardized APKHub filename.
+ * Inspects files produced by a provider in `workDir` strictly via streaming ZIP readers (`yauzl`)
+ * and streaming ZIP writers (`yazl`), never loading whole archives into RAM.
  */
 export async function finalizeDownloadedArtifacts(params: {
   packageId: string;
@@ -91,6 +211,10 @@ export async function finalizeDownloadedArtifacts(params: {
     (f) => f.toLowerCase().endsWith('.xapk') || f.toLowerCase().endsWith('.apks'),
   );
   if (xapkFile) {
+    const stat = fs.statSync(xapkFile);
+    if (stat.size > MAX_PACKAGE_BYTES) {
+      throw new FileTooLargeError(stat.size, MAX_PACKAGE_BYTES);
+    }
     producedPath = xapkFile;
   } else {
     const apkFiles = entries.filter((f) => f.toLowerCase().endsWith('.apk'));
@@ -99,65 +223,34 @@ export async function finalizeDownloadedArtifacts(params: {
     if (apkFiles.length === 0) return null;
 
     if (apkFiles.length === 1 && obbFiles.length === 0) {
+      const stat = fs.statSync(apkFiles[0]);
+      if (stat.size > MAX_PACKAGE_BYTES) {
+        throw new FileTooLargeError(stat.size, MAX_PACKAGE_BYTES);
+      }
       producedPath = apkFiles[0];
     } else {
-      // Bundle Split APKs and/or OBB files into a single standard .xapk archive
-      const zip = new JSZip();
-      const splitManifest: Array<{ file: string; id: string }> = [];
-
-      for (let i = 0; i < apkFiles.length; i += 1) {
-        const apkPath = apkFiles[i];
-        const baseName = path.basename(apkPath);
-        const data = fs.readFileSync(apkPath);
-        zip.file(baseName, data);
-        splitManifest.push({
-          file: baseName,
-          id: i === 0 ? 'base' : baseName.replace(/\.apk$/i, ''),
-        });
-      }
-
-      const expansions: Array<{ file: string; install_location: string; install_path: string }> = [];
-      for (const obbPath of obbFiles) {
-        const baseName = path.basename(obbPath);
-        const installPath = `Android/obb/${packageId}/${baseName}`;
-        zip.file(installPath, fs.readFileSync(obbPath));
-        expansions.push({
-          file: installPath,
-          install_location: 'EXTERNAL_STORAGE',
-          install_path: installPath,
-        });
-      }
-
-      const manifest: Record<string, unknown> = {
-        xapk_version: 2,
-        package_name: packageId,
-        name: appTitle || packageId,
-        split_apks: splitManifest,
-        ...(expansions.length > 0 ? { expansions } : {}),
-      };
-      const cleanReported = sanitizeVersionForFilename(params.reportedVersion);
-      if (cleanReported) {
-        manifest.version_name = cleanReported;
-      }
-
-      zip.file('manifest.json', JSON.stringify(manifest, null, 2));
-
       const outPath = path.join(workDir, `${packageId}.xapk`);
-      const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'STORE' });
-      fs.writeFileSync(outPath, buffer);
+      const bundled = await bundleSplitArtifactsStreaming({
+        apkFiles,
+        obbFiles,
+        packageId,
+        appTitle,
+        reportedVersion: params.reportedVersion,
+        outPath,
+      });
       producedPath = outPath;
-      includesObbHint = obbFiles.length > 0;
-      splitCountHint = apkFiles.length;
+      includesObbHint = bundled.includesObb;
+      splitCountHint = bundled.splitCount;
     }
   }
 
-  // Always inspect actual archive ZIP contents using AdmZip + app-info-parser
+  // Inspect actual archive ZIP contents via streaming yauzl
   const inspected = await inspectArchiveContents(producedPath);
   const actualExt = inspected.extension;
   const targetDiskPath = path.join(workDir, `${packageId}.${actualExt}`);
 
   if (path.resolve(producedPath) !== path.resolve(targetDiskPath)) {
-    fs.copyFileSync(producedPath, targetDiskPath);
+    fs.renameSync(producedPath, targetDiskPath);
     producedPath = targetDiskPath;
   }
 
@@ -220,7 +313,7 @@ interface BinaryManifestFields {
 }
 
 /**
- * Pure-Node Android Binary XML (AXML) parser fallback when resources.arsc is absent or app-info-parser cannot parse.
+ * Pure-Node Android Binary XML (AXML) parser reading only AndroidManifest.xml (KB-sized).
  */
 export function extractManifestFieldsFromBinaryXml(xmlBuf: Buffer): BinaryManifestFields {
   const empty: BinaryManifestFields = {
@@ -354,26 +447,31 @@ export function extractVersionFromBinaryManifest(xmlBuf: Buffer): string | null 
   return extractManifestFieldsFromBinaryXml(xmlBuf).versionName;
 }
 
-function normalizeParsedAppLabel(label: unknown): string | null {
-  const candidate = Array.isArray(label) ? label.find((v) => typeof v === 'string' && v.trim()) : label;
-  if (typeof candidate !== 'string') return null;
-  const trimmed = candidate.trim();
-  if (!trimmed || /^resourceId:/i.test(trimmed) || /^@\d+/.test(trimmed)) {
-    return null;
-  }
-  return trimmed;
-}
-
 function toOptionalSdkInt(val: unknown): number | null {
   const n = Number(val);
   return Number.isInteger(n) && n > 0 && n <= 60 ? n : null;
 }
 
-async function parseSingleApkWithAppInfoParser(
-  apkPath: string,
-  zipForFallback?: AdmZip,
-): Promise<BinaryManifestFields> {
-  const fields: BinaryManifestFields = {
+interface DiskZipScanResult {
+  abis: Set<string>;
+  hasRootManifest: boolean;
+  manifestFields: BinaryManifestFields;
+  manifestJsonBuf: Buffer | null;
+  innerApkEntries: yauzl.Entry[];
+  obbCount: number;
+}
+
+async function scanZipOnDisk(
+  filePath: string,
+  options: { extractManifest: boolean; extractManifestJson: boolean },
+): Promise<DiskZipScanResult> {
+  const zipfile = await openZipDisk(filePath);
+  const abis = new Set<string>();
+  const innerApkEntries: yauzl.Entry[] = [];
+  let hasRootManifest = false;
+  let obbCount = 0;
+  let manifestJsonBuf: Buffer | null = null;
+  let manifestFields: BinaryManifestFields = {
     packageName: null,
     versionName: null,
     versionCode: null,
@@ -383,98 +481,105 @@ async function parseSingleApkWithAppInfoParser(
   };
 
   try {
-    const parser = new AppInfoParser(apkPath);
-    const parsed = await parser.parse();
-    if (typeof parsed.package === 'string' && parsed.package.trim()) {
-      fields.packageName = parsed.package.trim();
+    await new Promise<void>((resolve, reject) => {
+      zipfile.on('error', reject);
+      zipfile.on('end', resolve);
+      zipfile.on('entry', (entry: yauzl.Entry) => {
+        const name = entry.fileName;
+        if (name.endsWith('/')) {
+          zipfile.readEntry();
+          return;
+        }
+
+        const libMatch = name.match(/^lib\/([^/]+)\/.+$/);
+        if (libMatch?.[1]) {
+          abis.add(libMatch[1]);
+        }
+
+        const lower = name.toLowerCase();
+        if (lower.endsWith('.apk')) {
+          innerApkEntries.push(entry);
+        } else if (lower.endsWith('.obb')) {
+          obbCount += 1;
+        }
+
+        if (name === 'AndroidManifest.xml') {
+          hasRootManifest = true;
+          if (options.extractManifest) {
+            readSmallEntryBuffer(zipfile, entry, 5 * 1024 * 1024)
+              .then((buf) => {
+                manifestFields = extractManifestFieldsFromBinaryXml(buf);
+                zipfile.readEntry();
+              })
+              .catch(() => zipfile.readEntry());
+            return;
+          }
+        } else if (lower === 'manifest.json' && options.extractManifestJson) {
+          readSmallEntryBuffer(zipfile, entry, 2 * 1024 * 1024)
+            .then((buf) => {
+              manifestJsonBuf = buf;
+              zipfile.readEntry();
+            })
+            .catch(() => zipfile.readEntry());
+          return;
+        }
+
+        zipfile.readEntry();
+      });
+
+      zipfile.readEntry();
+    });
+  } finally {
+    try {
+      zipfile.close();
+    } catch {
+      // ignore already closed
     }
-    if (typeof parsed.versionName === 'string' && parsed.versionName.trim()) {
-      fields.versionName = parsed.versionName.trim();
-    }
-    if (parsed.versionCode !== undefined && parsed.versionCode !== null) {
-      const vc = String(parsed.versionCode).trim();
-      if (vc) fields.versionCode = vc;
-    }
-    if (parsed.usesSdk) {
-      fields.minSdk = toOptionalSdkInt(parsed.usesSdk.minSdkVersion);
-      fields.targetSdk = toOptionalSdkInt(parsed.usesSdk.targetSdkVersion);
-    }
-    fields.appLabel = normalizeParsedAppLabel(parsed.application?.label);
-  } catch {
-    // Fallback below via binary AXML parser
   }
 
-  if (
-    zipForFallback &&
-    (!fields.packageName ||
-      !fields.versionName ||
-      !fields.versionCode ||
-      fields.minSdk === null ||
-      fields.targetSdk === null ||
-      !fields.appLabel)
-  ) {
-    const manifestEntry = zipForFallback.getEntry('AndroidManifest.xml');
-    if (manifestEntry && !manifestEntry.isDirectory) {
-      const xmlBuf = manifestEntry.getData();
-      const axml = extractManifestFieldsFromBinaryXml(xmlBuf);
-      fields.packageName = fields.packageName || axml.packageName;
-      fields.versionName = fields.versionName || axml.versionName;
-      fields.versionCode = fields.versionCode || axml.versionCode;
-      fields.minSdk = fields.minSdk ?? axml.minSdk;
-      fields.targetSdk = fields.targetSdk ?? axml.targetSdk;
-      fields.appLabel = fields.appLabel || axml.appLabel;
-    }
-  }
-
-  return fields;
-}
-
-function collectAbisFromAdmZip(zip: AdmZip, abis: Set<string>): void {
-  for (const entry of zip.getEntries()) {
-    if (entry.isDirectory) continue;
-    const match = entry.entryName.match(/^lib\/([^/]+)\/.+$/);
-    if (match?.[1]) {
-      abis.add(match[1]);
-    }
-  }
+  return {
+    abis,
+    hasRootManifest,
+    manifestFields,
+    manifestJsonBuf,
+    innerApkEntries,
+    obbCount,
+  };
 }
 
 /**
- * Inspects a downloaded APK/XAPK archive using `adm-zip` (central directory only) and `app-info-parser`.
- * Extracts package name, versionName, versionCode, minSdk, targetSdk, app name, lib/ ABIs, and XAPK status.
+ * Inspects a downloaded APK/XAPK archive strictly from disk via `yauzl` streams.
+ * Extracts only `AndroidManifest.xml`, `manifest.json`, and `lib/` directory names.
  */
 export async function inspectArchiveContents(filePath: string): Promise<ArchiveInspectionResult> {
   try {
-    const zip = new AdmZip(filePath);
-    const entries = zip.getEntries().filter((e) => !e.isDirectory);
+    const outerScan = await scanZipOnDisk(filePath, {
+      extractManifest: true,
+      extractManifestJson: true,
+    });
 
-    const manifestJsonEntry = entries.find((e) => e.entryName.toLowerCase() === 'manifest.json');
-    const innerApks = entries.filter((e) => e.entryName.toLowerCase().endsWith('.apk'));
-    const obbFiles = entries.filter((e) => e.entryName.toLowerCase().endsWith('.obb'));
-
-    const hasManifestJson = Boolean(manifestJsonEntry);
-    const isXapk = hasManifestJson && (innerApks.length > 1 || obbFiles.length > 0);
+    const hasManifestJson = Boolean(outerScan.manifestJsonBuf);
+    const isXapk =
+      hasManifestJson && (outerScan.innerApkEntries.length > 1 || outerScan.obbCount > 0);
     const extension: 'apk' | 'xapk' = isXapk ? 'xapk' : 'apk';
     const format: 'APK' | 'XAPK' | 'XAPK+OBB' = isXapk
-      ? obbFiles.length > 0
+      ? outerScan.obbCount > 0
         ? 'XAPK+OBB'
         : 'XAPK'
       : 'APK';
 
-    const abis = new Set<string>();
-    collectAbisFromAdmZip(zip, abis);
+    const abis = new Set<string>(outerScan.abis);
+    let filePackageName: string | null = outerScan.manifestFields.packageName;
+    let fileAppName: string | null = outerScan.manifestFields.appLabel;
+    let versionName: string | null =
+      sanitizeVersionForFilename(outerScan.manifestFields.versionName) || null;
+    let versionCode: string | null = outerScan.manifestFields.versionCode;
+    let minSdk: number | null = outerScan.manifestFields.minSdk;
+    let targetSdk: number | null = outerScan.manifestFields.targetSdk;
 
-    let filePackageName: string | null = null;
-    let fileAppName: string | null = null;
-    let versionName: string | null = null;
-    let versionCode: string | null = null;
-    let minSdk: number | null = null;
-    let targetSdk: number | null = null;
-
-    if (manifestJsonEntry) {
+    if (outerScan.manifestJsonBuf) {
       try {
-        const rawJson = manifestJsonEntry.getData().toString('utf8');
-        const parsed = JSON.parse(rawJson) as {
+        const parsed = JSON.parse(outerScan.manifestJsonBuf.toString('utf8')) as {
           package_name?: unknown;
           packageName?: unknown;
           name?: unknown;
@@ -492,9 +597,9 @@ export async function inspectArchiveContents(filePath: string): Promise<ArchiveI
             : typeof parsed.packageName === 'string'
               ? parsed.packageName
               : '';
-        if (pkg.trim()) filePackageName = pkg.trim();
+        if (!filePackageName && pkg.trim()) filePackageName = pkg.trim();
 
-        if (typeof parsed.name === 'string' && parsed.name.trim()) {
+        if (!fileAppName && typeof parsed.name === 'string' && parsed.name.trim()) {
           fileAppName = parsed.name.trim();
         }
 
@@ -504,59 +609,81 @@ export async function inspectArchiveContents(filePath: string): Promise<ArchiveI
             : typeof parsed.versionName === 'string'
               ? parsed.versionName
               : '';
-        versionName = sanitizeVersionForFilename(ver) || null;
+        if (!versionName) versionName = sanitizeVersionForFilename(ver) || null;
 
         const vc = parsed.version_code ?? parsed.versionCode;
-        if (vc !== undefined && vc !== null && String(vc).trim()) {
+        if (!versionCode && vc !== undefined && vc !== null && String(vc).trim()) {
           versionCode = String(vc).trim();
         }
 
-        minSdk = toOptionalSdkInt(parsed.min_sdk_version);
-        targetSdk = toOptionalSdkInt(parsed.target_sdk_version);
+        minSdk = minSdk ?? toOptionalSdkInt(parsed.min_sdk_version);
+        targetSdk = targetSdk ?? toOptionalSdkInt(parsed.target_sdk_version);
       } catch {
         // ignore invalid manifest.json
       }
     }
 
-    const hasRootManifest = Boolean(zip.getEntry('AndroidManifest.xml'));
-    if (hasRootManifest) {
-      const apkFields = await parseSingleApkWithAppInfoParser(filePath, zip);
-      filePackageName = apkFields.packageName || filePackageName;
-      fileAppName = apkFields.appLabel || fileAppName;
-      versionName = sanitizeVersionForFilename(apkFields.versionName) || versionName;
-      versionCode = apkFields.versionCode || versionCode;
-      minSdk = apkFields.minSdk ?? minSdk;
-      targetSdk = apkFields.targetSdk ?? targetSdk;
-    } else if (innerApks.length > 0) {
-      // Inspect inner APKs cleanly via temp files (only extract base.apk for manifest + scan split APKs for lib/)
-      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apkhub-inspect-'));
+    // For XAPK without root AndroidManifest.xml, stream inner APKs one by one to disk and scan via yauzl
+    if (!outerScan.hasRootManifest && outerScan.innerApkEntries.length > 0) {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apkhub-yauzl-'));
+      const baseNameCandidate =
+        outerScan.innerApkEntries.find((e) => path.basename(e.fileName).toLowerCase() === 'base.apk')
+          ?.fileName || outerScan.innerApkEntries[0].fileName;
+      const targetInnerNames = new Set(outerScan.innerApkEntries.map((e) => e.fileName));
+
+      let zipfile: yauzl.ZipFile | null = null;
       try {
-        const baseEntry =
-          innerApks.find((e) => path.basename(e.entryName).toLowerCase() === 'base.apk') ||
-          innerApks[0];
-
-        for (const inner of innerApks) {
-          try {
-            const innerBuf = inner.getData();
-            const innerZip = new AdmZip(innerBuf);
-            collectAbisFromAdmZip(innerZip, abis);
-
-            if (inner.entryName === baseEntry.entryName) {
-              const tempBaseApk = path.join(tempDir, 'base.apk');
-              fs.writeFileSync(tempBaseApk, innerBuf);
-              const apkFields = await parseSingleApkWithAppInfoParser(tempBaseApk, innerZip);
-              filePackageName = apkFields.packageName || filePackageName;
-              fileAppName = apkFields.appLabel || fileAppName;
-              versionName = sanitizeVersionForFilename(apkFields.versionName) || versionName;
-              versionCode = apkFields.versionCode || versionCode;
-              minSdk = apkFields.minSdk ?? minSdk;
-              targetSdk = apkFields.targetSdk ?? targetSdk;
+        zipfile = await openZipDisk(filePath);
+        await new Promise<void>((resolve, reject) => {
+          zipfile!.on('error', reject);
+          zipfile!.on('end', resolve);
+          zipfile!.on('entry', (entry: yauzl.Entry) => {
+            if (!targetInnerNames.has(entry.fileName)) {
+              zipfile!.readEntry();
+              return;
             }
-          } catch {
-            // ignore corrupted inner split
-          }
-        }
+            const tempApk = path.join(tempDir, 'inner.apk');
+            const isBase = entry.fileName === baseNameCandidate;
+
+            streamEntryToTempFile(zipfile!, entry, tempApk)
+              .then(() =>
+                scanZipOnDisk(tempApk, {
+                  extractManifest: isBase,
+                  extractManifestJson: false,
+                }),
+              )
+              .then((innerScan) => {
+                for (const abi of innerScan.abis) abis.add(abi);
+                if (isBase) {
+                  filePackageName = innerScan.manifestFields.packageName || filePackageName;
+                  fileAppName = innerScan.manifestFields.appLabel || fileAppName;
+                  versionName =
+                    sanitizeVersionForFilename(innerScan.manifestFields.versionName) || versionName;
+                  versionCode = innerScan.manifestFields.versionCode || versionCode;
+                  minSdk = innerScan.manifestFields.minSdk ?? minSdk;
+                  targetSdk = innerScan.manifestFields.targetSdk ?? targetSdk;
+                }
+              })
+              .catch(() => {
+                // ignore unreadable inner split
+              })
+              .finally(() => {
+                try {
+                  if (fs.existsSync(tempApk)) fs.unlinkSync(tempApk);
+                } catch {
+                  // ignore
+                }
+                zipfile!.readEntry();
+              });
+          });
+          zipfile!.readEntry();
+        });
       } finally {
+        try {
+          zipfile?.close();
+        } catch {
+          // ignore
+        }
         fs.rmSync(tempDir, { recursive: true, force: true });
       }
     }
@@ -565,8 +692,8 @@ export async function inspectArchiveContents(filePath: string): Promise<ArchiveI
       isXapk,
       extension,
       format,
-      splitCount: isXapk ? Math.max(innerApks.length, 1) : 1,
-      includesObb: obbFiles.length > 0,
+      splitCount: isXapk ? Math.max(outerScan.innerApkEntries.length, 1) : 1,
+      includesObb: outerScan.obbCount > 0,
       hasManifestJson,
       filePackageName,
       fileAppName,
@@ -654,27 +781,65 @@ export function buildContentDisposition(filename: string): string {
 /**
  * Verifies that an APK or bundled XAPK/APKS archive contains native libraries for `requestedArch`
  * inside `lib/`, OR has no `lib/` directory at all (pure Java/Kotlin app without native code).
- * Uses `adm-zip` central-directory scanning to avoid decompressing heavy `.so`/`.dex` payloads.
+ * Uses streaming `yauzl` central-directory scanning to avoid loading ZIP files into RAM.
  */
 export async function verifyArchiveArchitecture(
   filePath: string,
   requestedArch: ArchType,
 ): Promise<ArchVerificationResult> {
   try {
-    const zip = new AdmZip(filePath);
-    const foundAbis = new Set<string>();
-    collectAbisFromAdmZip(zip, foundAbis);
+    const outerScan = await scanZipOnDisk(filePath, {
+      extractManifest: false,
+      extractManifestJson: false,
+    });
+    const foundAbis = new Set<string>(outerScan.abis);
 
-    const innerApkEntries = zip
-      .getEntries()
-      .filter((e) => !e.isDirectory && e.entryName.toLowerCase().endsWith('.apk'));
-
-    for (const innerEntry of innerApkEntries) {
+    if (!outerScan.hasRootManifest && outerScan.innerApkEntries.length > 0) {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apkhub-abi-'));
+      const targetNames = new Set(outerScan.innerApkEntries.map((e) => e.fileName));
+      let zipfile: yauzl.ZipFile | null = null;
       try {
-        const innerZip = new AdmZip(innerEntry.getData());
-        collectAbisFromAdmZip(innerZip, foundAbis);
-      } catch {
-        // Ignore unreadable inner entry
+        zipfile = await openZipDisk(filePath);
+        await new Promise<void>((resolve, reject) => {
+          zipfile!.on('error', reject);
+          zipfile!.on('end', resolve);
+          zipfile!.on('entry', (entry: yauzl.Entry) => {
+            if (!targetNames.has(entry.fileName)) {
+              zipfile!.readEntry();
+              return;
+            }
+            const tempApk = path.join(tempDir, 'split.apk');
+            streamEntryToTempFile(zipfile!, entry, tempApk)
+              .then(() =>
+                scanZipOnDisk(tempApk, {
+                  extractManifest: false,
+                  extractManifestJson: false,
+                }),
+              )
+              .then((inner) => {
+                for (const abi of inner.abis) foundAbis.add(abi);
+              })
+              .catch(() => {
+                // ignore unreadable split
+              })
+              .finally(() => {
+                try {
+                  if (fs.existsSync(tempApk)) fs.unlinkSync(tempApk);
+                } catch {
+                  // ignore
+                }
+                zipfile!.readEntry();
+              });
+          });
+          zipfile!.readEntry();
+        });
+      } finally {
+        try {
+          zipfile?.close();
+        } catch {
+          // ignore
+        }
+        fs.rmSync(tempDir, { recursive: true, force: true });
       }
     }
 
@@ -756,7 +921,7 @@ function extractCertFingerprintFromDerContainer(buf: Buffer, depth = 0): string 
           return cert.fingerprint256;
         }
       } catch {
-        // Not a standalone X.509 certificate, continue walking inside
+        // Walk deeper
       }
     }
 
@@ -772,28 +937,24 @@ function extractCertFingerprintFromDerContainer(buf: Buffer, depth = 0): string 
   return null;
 }
 
-function extractCertSha256FromApkSigBlock(apkBuf: Buffer): string | null {
-  const magic = Buffer.from('APK Sig Block 42', 'ascii');
-  const magicIdx = apkBuf.lastIndexOf(magic);
-  if (magicIdx < 16) return null;
-
+function parseApkSigningBlockPairs(blockBuf: Buffer, magicPosInBuf: number): string | null {
   try {
-    const sizeOfBlockBottom = Number(apkBuf.readBigUInt64LE(magicIdx - 8));
-    const blockStart = magicIdx + 16 - sizeOfBlockBottom - 8;
-    if (blockStart < 0 || blockStart + 16 >= magicIdx) return null;
-    const sizeOfBlockTop = Number(apkBuf.readBigUInt64LE(blockStart));
+    const sizeOfBlockBottom = Number(blockBuf.readBigUInt64LE(magicPosInBuf - 8));
+    const blockStart = magicPosInBuf + 16 - sizeOfBlockBottom - 8;
+    if (blockStart < 0 || blockStart + 16 >= magicPosInBuf) return null;
+    const sizeOfBlockTop = Number(blockBuf.readBigUInt64LE(blockStart));
     if (sizeOfBlockTop !== sizeOfBlockBottom) return null;
 
     let pos = blockStart + 8;
-    const pairsEnd = magicIdx - 8;
+    const pairsEnd = magicPosInBuf - 8;
     while (pos + 12 <= pairsEnd) {
-      const pairLen = Number(apkBuf.readBigUInt64LE(pos));
+      const pairLen = Number(blockBuf.readBigUInt64LE(pos));
       pos += 8;
       if (pairLen < 4 || pos + pairLen > pairsEnd) break;
 
-      const id = apkBuf.readUInt32LE(pos);
+      const id = blockBuf.readUInt32LE(pos);
       if (id === 0x7109871a || id === 0xf05368c0) {
-        const val = apkBuf.subarray(pos + 4, pos + pairLen);
+        const val = blockBuf.subarray(pos + 4, pos + pairLen);
         if (val.length < 16) continue;
         let p = 4;
         const signerLen = val.readUInt32LE(p);
@@ -840,46 +1001,156 @@ function extractCertSha256FromApkSigBlock(apkBuf: Buffer): string | null {
 }
 
 /**
- * Extracts the APK signing certificate SHA-256 fingerprint (v2/v3 APK Signing Block or v1 META-INF/*.RSA|EC|DSA).
- * For bundled XAPK/APKS archives, inspects the base APK (or first inner APK).
+ * Reads ONLY the ZIP EOCD tail and the small APK Signing Block v2/v3 via random-access file reads
+ * without ever reading the whole APK into memory.
+ */
+async function extractCertSha256FromDiskSigBlock(apkPath: string): Promise<string | null> {
+  const fh = await fs.promises.open(apkPath, 'r');
+  try {
+    const stat = await fh.stat();
+    const fileSize = stat.size;
+    if (fileSize < 48) return null;
+
+    const tailLen = Math.min(fileSize, 65557);
+    const tailStart = fileSize - tailLen;
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    await fh.read(tailBuf, 0, tailLen, tailStart);
+
+    // Search backwards for ZIP EOCD signature 0x06054b50
+    let cdOffset = -1;
+    for (let i = tailLen - 22; i >= 0; i -= 1) {
+      if (tailBuf.readUInt32LE(i) === 0x06054b50) {
+        cdOffset = tailBuf.readUInt32LE(i + 16);
+        break;
+      }
+    }
+    if (cdOffset < 32 || cdOffset > fileSize) return null;
+
+    const footerBuf = Buffer.allocUnsafe(24);
+    await fh.read(footerBuf, 0, 24, cdOffset - 24);
+    if (!footerBuf.subarray(8, 24).equals(Buffer.from('APK Sig Block 42', 'ascii'))) {
+      return null;
+    }
+
+    const sizeOfBlock = Number(footerBuf.readBigUInt64LE(0));
+    if (!Number.isFinite(sizeOfBlock) || sizeOfBlock < 24 || sizeOfBlock > 2 * 1024 * 1024) {
+      return null;
+    }
+
+    const totalBlockLen = sizeOfBlock + 8;
+    const blockStart = cdOffset - totalBlockLen;
+    if (blockStart < 0) return null;
+
+    const blockBuf = Buffer.allocUnsafe(totalBlockLen);
+    await fh.read(blockBuf, 0, totalBlockLen, blockStart);
+    return parseApkSigningBlockPairs(blockBuf, totalBlockLen - 16);
+  } catch {
+    return null;
+  } finally {
+    await fh.close();
+  }
+}
+
+async function extractV1CertViaYauzl(apkPath: string): Promise<string | null> {
+  const zipfile = await openZipDisk(apkPath);
+  try {
+    return await new Promise<string | null>((resolve, reject) => {
+      let resolved = false;
+      zipfile.on('error', reject);
+      zipfile.on('end', () => {
+        if (!resolved) resolve(null);
+      });
+      zipfile.on('entry', (entry: yauzl.Entry) => {
+        if (resolved) return;
+        if (/^META-INF\/[^/]+\.(RSA|EC|DSA)$/i.test(entry.fileName)) {
+          readSmallEntryBuffer(zipfile, entry, 512 * 1024)
+            .then((pkcs7Buf) => {
+              const fp = extractCertFingerprintFromDerContainer(pkcs7Buf);
+              if (fp) {
+                resolved = true;
+                resolve(fp);
+              } else {
+                zipfile.readEntry();
+              }
+            })
+            .catch(() => zipfile.readEntry());
+          return;
+        }
+        zipfile.readEntry();
+      });
+      zipfile.readEntry();
+    });
+  } catch {
+    return null;
+  } finally {
+    try {
+      zipfile.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Extracts APK signing certificate SHA-256 fingerprint strictly from disk streams / random-access tail reads.
  */
 export async function extractApkSigningCertSha256(filePath: string): Promise<string | null> {
   try {
-    const outerZip = new AdmZip(filePath);
-    const hasRootManifest = Boolean(outerZip.getEntry('AndroidManifest.xml'));
+    const outerScan = await scanZipOnDisk(filePath, {
+      extractManifest: false,
+      extractManifestJson: false,
+    });
 
-    let apkBuf: Buffer;
-    let apkZip = outerZip;
-
-    if (hasRootManifest) {
-      apkBuf = fs.readFileSync(filePath);
-    } else {
-      const innerApks = outerZip
-        .getEntries()
-        .filter((e) => !e.isDirectory && e.entryName.toLowerCase().endsWith('.apk'));
-      const baseEntry =
-        innerApks.find((e) => path.basename(e.entryName).toLowerCase() === 'base.apk') ||
-        innerApks[0];
-      if (!baseEntry) return null;
-      apkBuf = baseEntry.getData();
-      apkZip = new AdmZip(apkBuf);
+    if (outerScan.hasRootManifest) {
+      const v2v3 = await extractCertSha256FromDiskSigBlock(filePath);
+      if (v2v3) return v2v3;
+      return await extractV1CertViaYauzl(filePath);
     }
 
-    // 1. Try APK Signature Scheme v2 / v3
-    const v2v3 = extractCertSha256FromApkSigBlock(apkBuf);
-    if (v2v3) return v2v3;
+    if (outerScan.innerApkEntries.length === 0) return null;
+    const baseEntryName =
+      outerScan.innerApkEntries.find((e) => path.basename(e.fileName).toLowerCase() === 'base.apk')
+        ?.fileName || outerScan.innerApkEntries[0].fileName;
 
-    // 2. Fallback to v1 JAR signature block (META-INF/*.RSA|EC|DSA)
-    const sigEntry = apkZip
-      .getEntries()
-      .find((e) => !e.isDirectory && /^META-INF\/[^/]+\.(RSA|EC|DSA)$/i.test(e.entryName));
-    if (sigEntry) {
-      const pkcs7Buf = sigEntry.getData();
-      const v1 = extractCertFingerprintFromDerContainer(pkcs7Buf);
-      if (v1) return v1;
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apkhub-cert-'));
+    const tempApk = path.join(tempDir, 'base.apk');
+    const zipfile = await openZipDisk(filePath);
+
+    try {
+      const extracted = await new Promise<boolean>((resolve, reject) => {
+        let done = false;
+        zipfile.on('error', reject);
+        zipfile.on('end', () => {
+          if (!done) resolve(false);
+        });
+        zipfile.on('entry', (entry: yauzl.Entry) => {
+          if (done) return;
+          if (entry.fileName === baseEntryName) {
+            streamEntryToTempFile(zipfile, entry, tempApk)
+              .then(() => {
+                done = true;
+                resolve(true);
+              })
+              .catch(() => resolve(false));
+            return;
+          }
+          zipfile.readEntry();
+        });
+        zipfile.readEntry();
+      });
+
+      if (!extracted || !fs.existsSync(tempApk)) return null;
+      const v2v3 = await extractCertSha256FromDiskSigBlock(tempApk);
+      if (v2v3) return v2v3;
+      return await extractV1CertViaYauzl(tempApk);
+    } finally {
+      try {
+        zipfile.close();
+      } catch {
+        // ignore
+      }
+      fs.rmSync(tempDir, { recursive: true, force: true });
     }
-
-    return null;
   } catch {
     return null;
   }

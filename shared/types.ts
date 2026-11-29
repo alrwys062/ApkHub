@@ -82,6 +82,11 @@ export interface DownloadJobEvent {
   packageId: string;
   status: 'queued' | 'checking-cache' | 'fetching' | 'bundling' | 'hashing' | 'completed' | 'failed';
   percent: number;
+  downloadedBytes?: number;
+  totalBytes?: number | null;
+  stageLabelAr?: string;
+  stageLabelEn?: string;
+  queuePosition?: number;
   activeProvider?: string;
   triedProviders: string[];
   messageAr: string;

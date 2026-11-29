@@ -1,5 +1,10 @@
 import type { ArchType, PackageFormat } from '../../shared/types.ts';
 
+export interface ProgressByteMetrics {
+  downloadedBytes?: number;
+  totalBytes?: number | null;
+}
+
 export interface ProviderDownloadContext {
   packageId: string;
   appTitle: string;
@@ -11,7 +16,12 @@ export interface ProviderDownloadContext {
   workDir: string;
   proxyUrl: string;
   signal: AbortSignal;
-  onProgress: (percent: number, messageAr: string, messageEn: string) => void;
+  onProgress: (
+    percent: number,
+    messageAr: string,
+    messageEn: string,
+    metrics?: ProgressByteMetrics,
+  ) => void;
 }
 
 export interface ProviderDownloadResult {
@@ -26,6 +36,7 @@ export interface ProviderDownloadResult {
   fallbackToArmv7?: boolean;
   includesObb?: boolean;
   splitCount?: number;
+  fileTooLarge?: boolean;
   error?: string;
 }
 

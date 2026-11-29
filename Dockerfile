@@ -46,4 +46,4 @@ RUN mkdir -p /app/server/cache /app/server/data /app/server/tmp
 
 EXPOSE 3000
 
-CMD ["npm", "start"]
+CMD ["node", "--max-old-space-size=384", "server.ts"]

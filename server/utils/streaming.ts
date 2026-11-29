@@ -1,0 +1,130 @@
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
+
+export const MAX_PACKAGE_BYTES = 300 * 1024 * 1024; // 300 MB hard limit
+
+export class FileTooLargeError extends Error {
+  sizeBytes: number;
+  limitBytes: number;
+
+  constructor(sizeBytes: number, limitBytes = MAX_PACKAGE_BYTES) {
+    const mb = (sizeBytes / (1024 * 1024)).toFixed(1);
+    const limitMb = Math.round(limitBytes / (1024 * 1024));
+    super(`File size (${mb} MB) exceeds maximum allowed limit (${limitMb} MB).`);
+    this.name = 'FileTooLargeError';
+    this.sizeBytes = sizeBytes;
+    this.limitBytes = limitBytes;
+  }
+}
+
+/**
+ * Streams a fetch Response body directly to `destPath` while computing SHA256 on the fly
+ * and enforcing `maxBytes` without buffering the file in RAM.
+ */
+export async function streamWebBodyToFileWithSha256(params: {
+  body: WebReadableStream<Uint8Array> | null;
+  contentLengthHeader?: string | null;
+  destPath: string;
+  maxBytes?: number;
+  signal?: AbortSignal;
+  onProgress?: (downloadedBytes: number, totalBytes: number | null) => void;
+}): Promise<{ sizeBytes: number; sha256: string }> {
+  const {
+    body,
+    contentLengthHeader,
+    destPath,
+    maxBytes = MAX_PACKAGE_BYTES,
+    signal,
+    onProgress,
+  } = params;
+
+  const parsedLen = contentLengthHeader ? Number(contentLengthHeader) : NaN;
+  const totalBytes = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : null;
+
+  if (totalBytes !== null && totalBytes > maxBytes) {
+    throw new FileTooLargeError(totalBytes, maxBytes);
+  }
+
+  if (!body) {
+    throw new Error('Upstream response returned an empty stream body.');
+  }
+
+  const hash = crypto.createHash('sha256');
+  let downloadedBytes = 0;
+  let lastProgressAt = 0;
+
+  const meterAndHash = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      downloadedBytes += chunk.length;
+      if (downloadedBytes > maxBytes) {
+        callback(new FileTooLargeError(downloadedBytes, maxBytes));
+        return;
+      }
+      hash.update(chunk);
+
+      if (onProgress) {
+        const now = Date.now();
+        if (now - lastProgressAt >= 300) {
+          lastProgressAt = now;
+          onProgress(downloadedBytes, totalBytes);
+        }
+      }
+
+      callback(null, chunk);
+    },
+  });
+
+  const readable = Readable.fromWeb(body);
+  const writer = fs.createWriteStream(destPath);
+
+  try {
+    await pipeline(readable, meterAndHash, writer, { signal });
+    if (onProgress) {
+      onProgress(downloadedBytes, totalBytes);
+    }
+    return {
+      sizeBytes: downloadedBytes,
+      sha256: hash.digest('hex'),
+    };
+  } catch (err) {
+    try {
+      if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+    } catch {
+      // ignore partial cleanup failure
+    }
+    throw err;
+  }
+}
+
+/**
+ * Copies `sourcePath` to `destPath` using Node streams while calculating SHA256 in a single pass.
+ */
+export async function copyFileWithSha256Stream(
+  sourcePath: string,
+  destPath: string,
+): Promise<{ sizeBytes: number; sha256: string }> {
+  const hash = crypto.createHash('sha256');
+  let sizeBytes = 0;
+
+  const hasher = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      sizeBytes += chunk.length;
+      hash.update(chunk);
+      callback(null, chunk);
+    },
+  });
+
+  await pipeline(
+    fs.createReadStream(sourcePath, { highWaterMark: 64 * 1024 }),
+    hasher,
+    fs.createWriteStream(destPath, { highWaterMark: 64 * 1024 }),
+  );
+
+  return {
+    sizeBytes,
+    sha256: hash.digest('hex'),
+  };
+}

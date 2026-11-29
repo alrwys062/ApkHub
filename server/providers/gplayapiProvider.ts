@@ -1,10 +1,15 @@
-import fs from 'node:fs';
 import path from 'node:path';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { fetch as undiciFetch } from 'undici';
 import type { ApkProvider, ProviderDownloadContext, ProviderDownloadResult } from './types.ts';
 import { DEVICE_PROFILES } from '../../shared/deviceProfiles.ts';
 import { createProxyDispatcher } from '../utils/validation.ts';
 import { finalizeDownloadedArtifacts } from '../utils/bundler.ts';
+import {
+  FileTooLargeError,
+  MAX_PACKAGE_BYTES,
+  streamWebBodyToFileWithSha256,
+} from '../utils/streaming.ts';
 
 interface DispenserAuthResponse {
   email?: string;
@@ -64,9 +69,10 @@ export const gplayapiProvider: ApkProvider = {
     const dispatcher = createProxyDispatcher(ctx.proxyUrl);
 
     ctx.onProgress(
-      35,
+      0,
       'جاري طلب جلسة مجهولة من خادم Aurora (gplayapi)...',
       'Requesting anonymous session via Aurora Dispenser (gplayapi)...',
+      { downloadedBytes: 0, totalBytes: null },
     );
 
     const auth = await fetchAuroraDispenserToken(profile.userAgent, ctx.proxyUrl, ctx.signal);
@@ -80,9 +86,10 @@ export const gplayapiProvider: ApkProvider = {
     }
 
     ctx.onProgress(
-      50,
+      0,
       'جاري الاستعلام عن بيانات الحزمة من واجهة gplayapi...',
       'Querying Finsky delivery endpoints via gplayapi...',
+      { downloadedBytes: 0, totalBytes: null },
     );
 
     try {
@@ -121,15 +128,47 @@ export const gplayapiProvider: ApkProvider = {
       }
 
       let index = 0;
+      let accumulatedBytes = 0;
       for (const dlUrl of downloadUrls.slice(0, 5)) {
         const fileRes = await undiciFetch(dlUrl, {
           dispatcher,
           signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(25_000)]),
         });
         if (!fileRes.ok) continue;
-        const arrBuf = Buffer.from(await fileRes.arrayBuffer());
+
         const fileName = index === 0 ? `${ctx.packageId}.apk` : `config.${ctx.arch}_${index}.apk`;
-        fs.writeFileSync(path.join(ctx.workDir, fileName), arrBuf);
+        const destPath = path.join(ctx.workDir, fileName);
+        const remainingCap = MAX_PACKAGE_BYTES - accumulatedBytes;
+        if (remainingCap <= 0) {
+          throw new FileTooLargeError(accumulatedBytes + 1, MAX_PACKAGE_BYTES);
+        }
+
+        const written = await streamWebBodyToFileWithSha256({
+          body: fileRes.body as unknown as WebReadableStream<Uint8Array> | null,
+          contentLengthHeader: fileRes.headers.get('content-length'),
+          destPath,
+          maxBytes: remainingCap,
+          signal: ctx.signal,
+          onProgress: (downloadedBytes, totalBytes) => {
+            const totalCurrent = accumulatedBytes + downloadedBytes;
+            const pct =
+              totalBytes && totalBytes > 0
+                ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
+                : 0;
+            const mbStr = (totalCurrent / (1024 * 1024)).toFixed(2);
+            const totalStr =
+              totalBytes && totalBytes > 0
+                ? ` / ${((accumulatedBytes + totalBytes) / (1024 * 1024)).toFixed(2)} MB`
+                : ' MB';
+            ctx.onProgress(
+              pct,
+              `جلب عبر gplayapi (${mbStr}${totalStr})...`,
+              `Fetching via gplayapi (${mbStr}${totalStr})...`,
+              { downloadedBytes: totalCurrent, totalBytes },
+            );
+          },
+        });
+        accumulatedBytes += written.sizeBytes;
         index += 1;
       }
 
@@ -153,6 +192,13 @@ export const gplayapiProvider: ApkProvider = {
         splitCount: bundled.splitCount,
       };
     } catch (err) {
+      if (err instanceof FileTooLargeError) {
+        return {
+          success: false,
+          fileTooLarge: true,
+          error: err.message,
+        };
+      }
       return {
         success: false,
         error: err instanceof Error ? err.message : 'gplayapi request failed.',

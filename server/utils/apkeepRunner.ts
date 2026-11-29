@@ -3,6 +3,8 @@ import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { summarizeSingleLineError } from './bundler.ts';
+import { MAX_PACKAGE_BYTES } from './streaming.ts';
+import type { ProgressByteMetrics } from '../providers/types.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -68,6 +70,10 @@ export function parseReportedPercent(text: string): number | null {
   return null;
 }
 
+/**
+ * Returns ONLY real percentage computed from actual downloaded bytes / expectedTotalBytes
+ * (or upstream reported percentage). Never invents an estimated curve.
+ */
 export function computeBytesProgressPercent(params: {
   downloadedBytes: number;
   expectedTotalBytes: number | null;
@@ -75,16 +81,12 @@ export function computeBytesProgressPercent(params: {
 }): number {
   const { downloadedBytes, expectedTotalBytes, reportedPercent } = params;
   if (expectedTotalBytes && expectedTotalBytes > 0 && downloadedBytes > 0) {
-    const raw = Math.round((downloadedBytes / expectedTotalBytes) * 100);
-    return Math.max(15, Math.min(89, 15 + Math.round(raw * 0.74)));
+    return Math.max(0, Math.min(100, Math.round((downloadedBytes / expectedTotalBytes) * 100)));
   }
   if (reportedPercent !== null) {
-    return Math.max(15, Math.min(89, 15 + Math.round(reportedPercent * 0.74)));
+    return Math.max(0, Math.min(100, Math.round(reportedPercent)));
   }
-  if (downloadedBytes <= 0) return 15;
-  // Smooth monotonic curve as bytes accumulate on disk even when upstream omits Content-Length
-  const mb = downloadedBytes / (1024 * 1024);
-  return Math.max(16, Math.min(88, Math.round(16 + (72 * mb) / (mb + 25))));
+  return 0;
 }
 
 export interface ActivitySpawnResult {
@@ -94,14 +96,16 @@ export interface ActivitySpawnResult {
   timedOut?: boolean;
   stallTimedOut?: boolean;
   maxTimedOut?: boolean;
+  fileTooLarge?: boolean;
+  sizeBytes?: number;
 }
 
 /**
- * Spawns `command` and fails ONLY if:
- * 1) the file size inside `outDir` fails to grow for `stallTimeoutMs` (default 60s), OR
- * 2) total execution exceeds `maxDurationMs` (default 8m), OR
- * 3) parent `signal` aborts.
- * Reports live MB & calculated percentage via `onProgress`.
+ * Spawns `command` and enforces:
+ * 1) Hard 300MB file size cap (`maxBytes`), aborting immediately if exceeded
+ * 2) Activity-based stall timeout if size in `outDir` does not grow for `stallTimeoutMs` (default 60s)
+ * 3) Max duration cap `maxDurationMs` (default 8m)
+ * 4) Real downloaded byte progress reporting without fake percentage estimation.
  */
 export async function runCommandWithActivityTimeout(params: {
   command: string;
@@ -110,10 +114,16 @@ export async function runCommandWithActivityTimeout(params: {
   env: NodeJS.ProcessEnv;
   signal: AbortSignal;
   sourceLabel: string;
+  maxBytes?: number;
   stallTimeoutMs?: number;
   maxDurationMs?: number;
   pollIntervalMs?: number;
-  onProgress?: (percent: number, messageAr: string, messageEn: string) => void;
+  onProgress?: (
+    percent: number,
+    messageAr: string,
+    messageEn: string,
+    metrics?: ProgressByteMetrics,
+  ) => void;
 }): Promise<ActivitySpawnResult> {
   const {
     command,
@@ -122,6 +132,7 @@ export async function runCommandWithActivityTimeout(params: {
     env,
     signal,
     sourceLabel,
+    maxBytes = MAX_PACKAGE_BYTES,
     stallTimeoutMs = APKEEP_STALL_TIMEOUT_MS,
     maxDurationMs = APKEEP_MAX_DURATION_MS,
     pollIntervalMs = 1000,
@@ -166,6 +177,18 @@ export async function runCommandWithActivityTimeout(params: {
       }
     };
 
+    const rejectTooLarge = (observedBytes: number) => {
+      killChild();
+      const mb = (observedBytes / (1024 * 1024)).toFixed(1);
+      const limitMb = Math.round(maxBytes / (1024 * 1024));
+      finish({
+        ok: false,
+        fileTooLarge: true,
+        sizeBytes: observedBytes,
+        error: `${sourceLabel}: file size (${mb} MB) exceeds maximum allowed limit (${limitMb} MB).`,
+      });
+    };
+
     const onParentAbort = () => {
       killChild();
       finish({
@@ -194,7 +217,13 @@ export async function runCommandWithActivityTimeout(params: {
 
     const inspectChunk = (chunkText: string) => {
       const total = parseReportedTotalBytes(chunkText);
-      if (total) expectedTotalBytes = total;
+      if (total) {
+        expectedTotalBytes = total;
+        if (total > maxBytes) {
+          rejectTooLarge(total);
+          return;
+        }
+      }
       const pct = parseReportedPercent(chunkText);
       if (pct !== null) reportedPercent = pct;
     };
@@ -215,12 +244,17 @@ export async function runCommandWithActivityTimeout(params: {
       const currentBytes = getDirectoryBytesRecursive(outDir);
       const now = Date.now();
 
+      if (currentBytes > maxBytes) {
+        rejectTooLarge(currentBytes);
+        return;
+      }
+
       if (currentBytes > lastBytes) {
         lastBytes = currentBytes;
         lastGrowthAt = now;
       }
 
-      if (onProgress && currentBytes > 0) {
+      if (onProgress) {
         const pct = computeBytesProgressPercent({
           downloadedBytes: currentBytes,
           expectedTotalBytes,
@@ -230,11 +264,15 @@ export async function runCommandWithActivityTimeout(params: {
         const totalStr =
           expectedTotalBytes && expectedTotalBytes > 0
             ? ` / ${(expectedTotalBytes / (1024 * 1024)).toFixed(2)} MB`
-            : '';
+            : ' MB';
         onProgress(
           pct,
-          `جاري التحميل عبر ${sourceLabel} (${mbStr}${totalStr} MB)...`,
-          `Downloading via ${sourceLabel} (${mbStr}${totalStr} MB)...`,
+          `جلب عبر ${sourceLabel} (${mbStr}${totalStr})...`,
+          `Fetching via ${sourceLabel} (${mbStr}${totalStr})...`,
+          {
+            downloadedBytes: currentBytes,
+            totalBytes: expectedTotalBytes,
+          },
         );
       }
 
@@ -257,8 +295,13 @@ export async function runCommandWithActivityTimeout(params: {
     });
 
     child.on('close', (code) => {
+      const finalBytes = getDirectoryBytesRecursive(outDir);
+      if (finalBytes > maxBytes) {
+        rejectTooLarge(finalBytes);
+        return;
+      }
       if (code === 0) {
-        finish({ ok: true, stdout });
+        finish({ ok: true, stdout, sizeBytes: finalBytes });
       } else {
         const detail = stderr.trim() || stdout.trim() || `Exited with code ${code}`;
         finish({

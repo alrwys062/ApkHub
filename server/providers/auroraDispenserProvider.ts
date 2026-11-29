@@ -1,11 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { fetch as undiciFetch } from 'undici';
 import type { ApkProvider, ProviderDownloadContext, ProviderDownloadResult } from './types.ts';
 import { DEVICE_PROFILES } from '../../shared/deviceProfiles.ts';
 import { createProxyDispatcher } from '../utils/validation.ts';
 import { finalizeDownloadedArtifacts } from '../utils/bundler.ts';
 import { checkFdroidPackageExists } from '../utils/fdroid.ts';
+import {
+  FileTooLargeError,
+  MAX_PACKAGE_BYTES,
+  streamWebBodyToFileWithSha256,
+} from '../utils/streaming.ts';
 
 const AURORA_DISPENSER_TIMEOUT_MS = 10_000;
 
@@ -37,9 +43,10 @@ export const auroraDispenserProvider: ApkProvider = {
 
     try {
       ctx.onProgress(
-        75,
+        0,
         'جاري التحقق السريع من مستودع F-Droid وخادم Aurora Dispenser (مهلة 10 ثوانٍ)...',
         'Checking F-Droid index & Aurora Dispenser (10s timeout)...',
+        { downloadedBytes: 0, totalBytes: null },
       );
 
       let fdroidReason = 'Not published on F-Droid';
@@ -70,9 +77,10 @@ export const auroraDispenserProvider: ApkProvider = {
             } else {
               const apkUrl = `https://f-droid.org/repo/${encodeURIComponent(ctx.packageId)}_${versionCode}.apk`;
               ctx.onProgress(
-                84,
-                'جاري تحميل الحزمة الموقّعة من مستودع F-Droid...',
-                'Downloading signed APK from F-Droid repository...',
+                0,
+                'جلب الحزمة الموقّعة من مستودع F-Droid...',
+                'Fetching signed APK from F-Droid repository...',
+                { downloadedBytes: 0, totalBytes: null },
               );
 
               const apkRes = await undiciFetch(apkUrl, {
@@ -84,9 +92,32 @@ export const auroraDispenserProvider: ApkProvider = {
                 fdroidReason = `F-Droid APK download returned HTTP ${apkRes.status}`;
               } else {
                 const outFile = path.join(ctx.workDir, `${ctx.packageId}.apk`);
-                const buffer = Buffer.from(await apkRes.arrayBuffer());
-                if (buffer.byteLength > 1024) {
-                  fs.writeFileSync(outFile, buffer);
+                const written = await streamWebBodyToFileWithSha256({
+                  body: apkRes.body as unknown as WebReadableStream<Uint8Array> | null,
+                  contentLengthHeader: apkRes.headers.get('content-length'),
+                  destPath: outFile,
+                  maxBytes: MAX_PACKAGE_BYTES,
+                  signal: combinedSignal,
+                  onProgress: (downloadedBytes, totalBytes) => {
+                    const pct =
+                      totalBytes && totalBytes > 0
+                        ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
+                        : 0;
+                    const mbStr = (downloadedBytes / (1024 * 1024)).toFixed(2);
+                    const totalStr =
+                      totalBytes && totalBytes > 0
+                        ? ` / ${(totalBytes / (1024 * 1024)).toFixed(2)} MB`
+                        : ' MB';
+                    ctx.onProgress(
+                      pct,
+                      `جلب من F-Droid (${mbStr}${totalStr})...`,
+                      `Fetching from F-Droid (${mbStr}${totalStr})...`,
+                      { downloadedBytes, totalBytes },
+                    );
+                  },
+                });
+
+                if (written.sizeBytes > 1024) {
                   const bundled = await finalizeDownloadedArtifacts({
                     packageId: ctx.packageId,
                     appTitle: ctx.appTitle,
@@ -109,12 +140,25 @@ export const auroraDispenserProvider: ApkProvider = {
                       splitCount: bundled.splitCount,
                     };
                   }
+                } else {
+                  try {
+                    if (fs.existsSync(outFile)) fs.unlinkSync(outFile);
+                  } catch {
+                    // ignore cleanup failure
+                  }
                 }
                 fdroidReason = 'F-Droid APK payload was empty or invalid';
               }
             }
           }
         } catch (err) {
+          if (err instanceof FileTooLargeError) {
+            return {
+              success: false,
+              fileTooLarge: true,
+              error: err.message,
+            };
+          }
           fdroidReason = err instanceof Error ? err.message : 'F-Droid request failed';
         }
       }

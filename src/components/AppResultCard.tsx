@@ -779,13 +779,19 @@ export function AppResultCard({
           )}
         </div>
 
-        {/* Live SSE Preparation Progress OR Clean Fallback Card on Exhaustion */}
+        {/* Background Job Preparation Progress (2s polling) OR Clean Fallback Card */}
         {downloadJob && (!isPrepared || downloadJob.status === 'failed' || isDownloading) && (
           downloadJob.status === 'failed' ? (
             <div className="mt-5 rounded-2xl border border-amber-400/30 bg-[#0d0923]/90 p-4">
               <div className="flex items-center gap-2.5 text-sm font-bold text-amber-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
-                <span>{t.directFailedTitle}</span>
+                <span>
+                  {downloadJob.errorCode === 'FILE_TOO_LARGE'
+                    ? lang === 'ar'
+                      ? downloadJob.messageAr
+                      : downloadJob.messageEn
+                    : t.directFailedTitle}
+                </span>
               </div>
               <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                 {TOP_FALLBACK_SOURCE_IDS.map((id) => {
@@ -810,11 +816,41 @@ export function AppResultCard({
             </div>
           ) : (
             <div className="mt-5 rounded-2xl border border-violet-400/20 bg-[#0d0923]/85 p-4">
-              <div className="flex items-center justify-between text-xs font-semibold">
+              <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-bold">
+                <span className="text-violet-300">
+                  {lang === 'ar' ? 'المرحلة: ' : 'Stage: '}
+                  {lang === 'ar'
+                    ? downloadJob.stageLabelAr ||
+                      (downloadJob.status === 'queued'
+                        ? 'في الانتظار'
+                        : downloadJob.status === 'checking-cache'
+                          ? 'التحقق من الكاش'
+                          : downloadJob.status === 'fetching'
+                            ? 'جلب'
+                            : downloadJob.status === 'hashing' || downloadJob.status === 'bundling'
+                              ? 'تحليل'
+                              : 'جاهز')
+                    : downloadJob.stageLabelEn || downloadJob.status}
+                </span>
+                {typeof downloadJob.downloadedBytes === 'number' && downloadJob.downloadedBytes > 0 && (
+                  <span translate="no" className="notranslate font-mono text-slate-300 tabular-nums" dir="ltr">
+                    {(downloadJob.downloadedBytes / (1024 * 1024)).toFixed(2)} MB
+                    {downloadJob.totalBytes && downloadJob.totalBytes > 0
+                      ? ` / ${(downloadJob.totalBytes / (1024 * 1024)).toFixed(2)} MB`
+                      : ''}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold">
                 <span className="text-slate-200">
                   {lang === 'ar' ? downloadJob.messageAr : downloadJob.messageEn}
                 </span>
-                <span className="font-mono text-blue-300 tabular-nums">{downloadJob.percent}%</span>
+                <span className="shrink-0 font-mono text-blue-300 tabular-nums">
+                  {downloadJob.percent > 0 || (downloadJob.totalBytes && downloadJob.totalBytes > 0)
+                    ? `${downloadJob.percent}%`
+                    : '—'}
+                </span>
               </div>
 
               <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">

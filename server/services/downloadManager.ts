@@ -5,7 +5,12 @@ import { EventEmitter } from 'node:events';
 import type { ArchType, DownloadJobEvent, PackageFormat } from '../../shared/types.ts';
 import { buildDownloadFilename, sanitizeVersionForFilename } from '../../shared/filename.ts';
 import { appendDownloadLog, appendLog, getStore, saveStore } from '../utils/store.ts';
-import { findValidCacheEntry, getCacheEntryByKey, storeInCache } from '../utils/cache.ts';
+import {
+  cleanupTempDir,
+  findValidCacheEntry,
+  getCacheEntryByKey,
+  storeInCache,
+} from '../utils/cache.ts';
 import { PROVIDERS_MAP } from '../providers/registry.ts';
 import {
   buildFileAnalysisMetadata,
@@ -14,9 +19,20 @@ import {
   summarizeSingleLineError,
   verifyArchiveArchitecture,
 } from '../utils/bundler.ts';
+import { FileTooLargeError, MAX_PACKAGE_BYTES } from '../utils/streaming.ts';
 import { resolveConfinedPath, resolveProxyUrlForCountry } from '../utils/validation.ts';
 
 const TMP_BASE_DIR = path.resolve(process.cwd(), 'server', 'tmp');
+
+export interface StartDownloadParams {
+  packageId: string;
+  appTitle: string;
+  arch: ArchType;
+  androidApi: number;
+  country: string;
+  deviceProfileId: string;
+  preferredFormat: PackageFormat;
+}
 
 interface JobRecord {
   latestEvent: DownloadJobEvent;
@@ -24,6 +40,27 @@ interface JobRecord {
 }
 
 const jobs = new Map<string, JobRecord>();
+let activeJobId: string | null = null;
+const jobQueue: Array<{ jobId: string; params: StartDownloadParams }> = [];
+
+function formatMemMb(bytes: number): string {
+  return (bytes / (1024 * 1024)).toFixed(1);
+}
+
+function logStageMemory(
+  stage: 'checking-cache' | 'fetching' | 'analyzing' | 'caching',
+  phase: 'start' | 'end',
+  packageId: string,
+  jobId: string,
+): void {
+  const mem = process.memoryUsage();
+  appendLog({
+    level: 'info',
+    source: `memory:${stage}:${phase}`,
+    packageId,
+    message: `Job ${jobId.slice(0, 8)} [${stage}:${phase}] RAM rss=${formatMemMb(mem.rss)}MB heapUsed=${formatMemMb(mem.heapUsed)}/${formatMemMb(mem.heapTotal)}MB external=${formatMemMb(mem.external)}MB`,
+  });
+}
 
 // Clean up finished job records after 15 minutes
 function scheduleJobCleanup(jobId: string): void {
@@ -44,52 +81,96 @@ function emitJobEvent(jobId: string, event: DownloadJobEvent): void {
   record.emitter.emit('update', event);
 }
 
-export function startDownloadJob(params: {
-  packageId: string;
-  appTitle: string;
-  arch: ArchType;
-  androidApi: number;
-  country: string;
-  deviceProfileId: string;
-  preferredFormat: PackageFormat;
-}): DownloadJobEvent {
+function refreshQueuedPositions(): void {
+  jobQueue.forEach((queued, idx) => {
+    const rec = jobs.get(queued.jobId);
+    if (!rec || rec.latestEvent.status !== 'queued') return;
+    const pos = idx + (activeJobId ? 2 : 1);
+    if (rec.latestEvent.queuePosition === pos) return;
+    emitJobEvent(queued.jobId, {
+      ...rec.latestEvent,
+      queuePosition: pos,
+      messageAr: `في الانتظار (الترتيب #${pos} في الطابور)...`,
+      messageEn: `Waiting in queue (position #${pos})...`,
+    });
+  });
+}
+
+async function drainQueue(): Promise<void> {
+  if (activeJobId !== null) return;
+  const next = jobQueue.shift();
+  if (!next) return;
+
+  activeJobId = next.jobId;
+  refreshQueuedPositions();
+
+  const activeSet = new Set<string>([next.jobId]);
+  cleanupTempDir(activeSet);
+
+  try {
+    await runPipeline(next.jobId, next.params);
+  } finally {
+    activeJobId = null;
+    cleanupTempDir(new Set<string>());
+    void drainQueue();
+  }
+}
+
+export function startDownloadJob(params: StartDownloadParams): DownloadJobEvent {
   const jobId = crypto.randomUUID();
+  const queuePosition = (activeJobId ? 1 : 0) + jobQueue.length + 1;
+  const isWaitingBehindActive = activeJobId !== null || jobQueue.length > 0;
+
   const initialEvent: DownloadJobEvent = {
     jobId,
     packageId: params.packageId,
-    status: 'checking-cache',
-    percent: 10,
+    status: 'queued',
+    percent: 0,
+    downloadedBytes: 0,
+    totalBytes: null,
+    stageLabelAr: 'في الانتظار',
+    stageLabelEn: 'Queued',
+    queuePosition,
     triedProviders: [],
-    messageAr: 'جاري التحقق من ذاكرة التخزين المؤقت (24 ساعة)...',
-    messageEn: 'Checking 24-hour file cache...',
+    messageAr: isWaitingBehindActive
+      ? `في الانتظار (الترتيب #${queuePosition} — يتم تنفيذ مهمة واحدة فقط في كل وقت)...`
+      : 'في الانتظار لبدء التجهيز...',
+    messageEn: isWaitingBehindActive
+      ? `Waiting in queue (position #${queuePosition} — single active job at a time)...`
+      : 'Queued to start preparation...',
   };
 
   const emitter = new EventEmitter();
   jobs.set(jobId, { latestEvent: initialEvent, emitter });
+  jobQueue.push({ jobId, params });
 
-  // Execute async pipeline without blocking the HTTP response
-  void runPipeline(jobId, params);
+  // Trigger single-concurrency queue drain without blocking HTTP response
+  void drainQueue();
 
   return initialEvent;
 }
 
-async function runPipeline(
-  jobId: string,
-  params: {
-    packageId: string;
-    appTitle: string;
-    arch: ArchType;
-    androidApi: number;
-    country: string;
-    deviceProfileId: string;
-    preferredFormat: PackageFormat;
-  },
-): Promise<void> {
+async function runPipeline(jobId: string, params: StartDownloadParams): Promise<void> {
   const store = getStore();
   let workDir = '';
 
   try {
     // 1. Check 24h Cache first
+    logStageMemory('checking-cache', 'start', params.packageId, jobId);
+    emitJobEvent(jobId, {
+      jobId,
+      packageId: params.packageId,
+      status: 'checking-cache',
+      percent: 0,
+      downloadedBytes: 0,
+      totalBytes: null,
+      stageLabelAr: 'التحقق من الكاش',
+      stageLabelEn: 'Checking cache',
+      triedProviders: [],
+      messageAr: 'جاري التحقق من ذاكرة التخزين المؤقت (24 ساعة)...',
+      messageEn: 'Checking 24-hour file cache...',
+    });
+
     const cached = findValidCacheEntry(
       params.packageId,
       params.arch,
@@ -111,14 +192,18 @@ async function runPipeline(
       if (!fileInfo) {
         const diskEntry = getCacheEntryByKey(cached.cacheKey);
         if (diskEntry) {
+          logStageMemory('analyzing', 'start', params.packageId, jobId);
           const inspectedCached = await inspectArchiveContents(diskEntry.filePath);
           fileInfo = buildFileAnalysisMetadata({
             inspected: inspectedCached,
             expectedPackageId: params.packageId,
             expectedArch: actualArch,
           });
+          logStageMemory('analyzing', 'end', params.packageId, jobId);
         }
       }
+
+      logStageMemory('checking-cache', 'end', params.packageId, jobId);
 
       appendDownloadLog({
         packageId: params.packageId,
@@ -139,6 +224,10 @@ async function runPipeline(
         packageId: params.packageId,
         status: 'completed',
         percent: 100,
+        downloadedBytes: cached.sizeBytes,
+        totalBytes: cached.sizeBytes,
+        stageLabelAr: 'جاهز',
+        stageLabelEn: 'Ready',
         activeProvider: cached.providerUsed,
         triedProviders: [cached.providerUsed],
         messageAr: 'تم العثور على الملف في الكاش (24 ساعة) وتحليله والتحقق منه بنجاح.',
@@ -170,6 +259,8 @@ async function runPipeline(
       return;
     }
 
+    logStageMemory('checking-cache', 'end', params.packageId, jobId);
+
     // 2. Prepare confined working directory
     fs.mkdirSync(TMP_BASE_DIR, { recursive: true });
     workDir = resolveConfinedPath(TMP_BASE_DIR, jobId);
@@ -198,6 +289,9 @@ async function runPipeline(
     const proxyUrl = resolveProxyUrlForCountry(params.country, store.proxies);
     const triedProviders: string[] = [];
     const providerErrors: string[] = [];
+    const maxLimitMb = Math.round(MAX_PACKAGE_BYTES / (1024 * 1024));
+
+    logStageMemory('fetching', 'start', params.packageId, jobId);
 
     for (const providerCfg of enabledProviders) {
       const provider = PROVIDERS_MAP[providerCfg.id];
@@ -229,11 +323,15 @@ async function runPipeline(
         jobId,
         packageId: params.packageId,
         status: 'fetching',
-        percent: Math.min(80, 15 + triedProviders.length * 16),
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: null,
+        stageLabelAr: 'جلب',
+        stageLabelEn: 'Fetching',
         activeProvider: provider.id,
         triedProviders: [...triedProviders],
-        messageAr: `جاري محاولة السحب عبر ${provider.name} (${timeoutLabelAr})...`,
-        messageEn: `Attempting download via ${provider.name} (${timeoutLabelEn})...`,
+        messageAr: `جلب عبر ${provider.name} (${timeoutLabelAr})...`,
+        messageEn: `Fetching via ${provider.name} (${timeoutLabelEn})...`,
       });
 
       const providerSubDir = resolveConfinedPath(workDir, provider.id);
@@ -268,13 +366,17 @@ async function runPipeline(
             workDir: providerSubDir,
             proxyUrl,
             signal: controller.signal,
-            onProgress: (percent, messageAr, messageEn) => {
+            onProgress: (percent, messageAr, messageEn, metrics) => {
               if (!timedOut) {
                 emitJobEvent(jobId, {
                   jobId,
                   packageId: params.packageId,
                   status: 'fetching',
                   percent,
+                  downloadedBytes: metrics?.downloadedBytes,
+                  totalBytes: metrics?.totalBytes ?? null,
+                  stageLabelAr: 'جلب',
+                  stageLabelEn: 'Fetching',
                   activeProvider: provider.id,
                   triedProviders: [...triedProviders],
                   messageAr,
@@ -286,26 +388,97 @@ async function runPipeline(
           timeoutPromise,
         ]);
       } catch (err) {
-        result = {
-          success: false as const,
-          error: err instanceof Error ? err.message : String(err),
-        };
+        if (err instanceof FileTooLargeError) {
+          result = {
+            success: false as const,
+            fileTooLarge: true,
+            error: err.message,
+          };
+        } else {
+          result = {
+            success: false as const,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
       } finally {
         if (timerId) clearTimeout(timerId);
       }
 
+      if ('fileTooLarge' in result && result.fileTooLarge) {
+        logStageMemory('fetching', 'end', params.packageId, jobId);
+        const rejectMsg = summarizeSingleLineError(
+          result.error || `Package exceeds ${maxLimitMb} MB limit`,
+        );
+        appendLog({
+          level: 'warn',
+          source: `provider:${provider.id}`,
+          packageId: params.packageId,
+          message: `[TOO LARGE >${maxLimitMb}MB] ${provider.name}: ${rejectMsg}`,
+        });
+        emitJobEvent(jobId, {
+          jobId,
+          packageId: params.packageId,
+          status: 'failed',
+          percent: 0,
+          stageLabelAr: 'فشل',
+          stageLabelEn: 'Failed',
+          activeProvider: provider.id,
+          triedProviders: [...triedProviders],
+          messageAr: `حجم الملف يتجاوز الحد الأقصى المسموح به (${maxLimitMb} MB). حمّل التطبيق من أحد المصادر البديلة أدناه.`,
+          messageEn: `File size exceeds the ${maxLimitMb} MB server limit. Please download from one of the alternative sources below.`,
+          errorCode: 'FILE_TOO_LARGE',
+          errorDetails: rejectMsg,
+        });
+        scheduleJobCleanup(jobId);
+        return;
+      }
+
       if (result.success && result.filePath && result.filename) {
+        logStageMemory('fetching', 'end', params.packageId, jobId);
+
+        const fileStat = fs.statSync(result.filePath);
+        if (fileStat.size > MAX_PACKAGE_BYTES) {
+          const tooLargeErr = new FileTooLargeError(fileStat.size, MAX_PACKAGE_BYTES);
+          appendLog({
+            level: 'warn',
+            source: `provider:${provider.id}`,
+            packageId: params.packageId,
+            message: `[TOO LARGE >${maxLimitMb}MB] ${provider.name}: ${tooLargeErr.message}`,
+          });
+          emitJobEvent(jobId, {
+            jobId,
+            packageId: params.packageId,
+            status: 'failed',
+            percent: 0,
+            stageLabelAr: 'فشل',
+            stageLabelEn: 'Failed',
+            activeProvider: provider.id,
+            triedProviders: [...triedProviders],
+            messageAr: `حجم الملف يتجاوز الحد الأقصى المسموح به (${maxLimitMb} MB). حمّل التطبيق من أحد المصادر البديلة أدناه.`,
+            messageEn: `File size exceeds the ${maxLimitMb} MB server limit. Please download from one of the alternative sources below.`,
+            errorCode: 'FILE_TOO_LARGE',
+            errorDetails: tooLargeErr.message,
+          });
+          scheduleJobCleanup(jobId);
+          return;
+        }
+
         const expectedArch = result.fallbackToArmv7 ? 'armeabi-v7a' : params.arch;
 
+        logStageMemory('analyzing', 'start', params.packageId, jobId);
         emitJobEvent(jobId, {
           jobId,
           packageId: params.packageId,
           status: 'hashing',
-          percent: 90,
+          percent: 100,
+          downloadedBytes: fileStat.size,
+          totalBytes: fileStat.size,
+          stageLabelAr: 'تحليل',
+          stageLabelEn: 'Analyzing',
           activeProvider: provider.id,
           triedProviders: [...triedProviders],
-          messageAr: 'جاري تحليل الحزمة (adm-zip / AndroidManifest) ومطابقة الاسم والمعمارية...',
-          messageEn: 'Analyzing package archive (AndroidManifest, SDKs, ABIs, SHA256)...',
+          messageAr: 'تحليل الحزمة من القرص (yauzl / AndroidManifest / SHA-256)...',
+          messageEn: 'Analyzing archive from disk (yauzl, AndroidManifest, ABIs, cert)...',
         });
 
         const inspected = await inspectArchiveContents(result.filePath);
@@ -317,6 +490,7 @@ async function runPipeline(
 
         // 1. Mandatory package name verification from extracted file metadata
         if (!fileInfo.packageMatched) {
+          logStageMemory('analyzing', 'end', params.packageId, jobId);
           const pkgReason = `[PACKAGE MISMATCH] ${provider.name}: expected "${params.packageId}", got "${inspected.filePackageName || 'unknown'}"`;
           providerErrors.push(pkgReason);
           appendLog({
@@ -331,6 +505,7 @@ async function runPipeline(
         // 2. Mandatory lib/ architecture verification
         const archCheck = await verifyArchiveArchitecture(result.filePath, expectedArch);
         if (!archCheck.valid || !fileInfo.archMatched) {
+          logStageMemory('analyzing', 'end', params.packageId, jobId);
           const mismatchReason = `[ARCH MISMATCH] ${provider.name}: ${archCheck.reason || `requested ${expectedArch}, found [${fileInfo.libArchs.join(', ')}]`}`;
           providerErrors.push(mismatchReason);
           appendLog({
@@ -358,8 +533,11 @@ async function runPipeline(
         });
 
         const certSha256 = await extractApkSigningCertSha256(result.filePath);
+        logStageMemory('analyzing', 'end', params.packageId, jobId);
+
         const resolvedSource = result.sourceUsed || provider.id;
 
+        logStageMemory('caching', 'start', params.packageId, jobId);
         const cachedEntry = await storeInCache({
           packageId: params.packageId,
           arch: params.arch,
@@ -379,6 +557,7 @@ async function runPipeline(
           includesObb: inspected.includesObb || Boolean(result.includesObb),
           splitCount: Math.max(inspected.splitCount, result.splitCount || 1),
         });
+        logStageMemory('caching', 'end', params.packageId, jobId);
 
         store.stats.totalDownloads += 1;
         saveStore();
@@ -409,6 +588,10 @@ async function runPipeline(
           packageId: params.packageId,
           status: 'completed',
           percent: 100,
+          downloadedBytes: cachedEntry.sizeBytes,
+          totalBytes: cachedEntry.sizeBytes,
+          stageLabelAr: 'جاهز',
+          stageLabelEn: 'Ready',
           activeProvider: provider.id,
           triedProviders: [...triedProviders],
           messageAr: `اكتمل التجهيز والتحقق عبر ${resolvedSource} بنجاح.`,
@@ -454,6 +637,8 @@ async function runPipeline(
       });
     }
 
+    logStageMemory('fetching', 'end', params.packageId, jobId);
+
     // All enabled providers failed
     const summaryError = providerErrors.join(' | ');
     appendLog({
@@ -467,7 +652,9 @@ async function runPipeline(
       jobId,
       packageId: params.packageId,
       status: 'failed',
-      percent: 100,
+      percent: 0,
+      stageLabelAr: 'فشل',
+      stageLabelEn: 'Failed',
       triedProviders,
       messageAr: 'تعذّر التحميل المباشر، حمّل من هذه المصادر',
       messageEn: 'Direct download failed, download from these sources',
@@ -485,7 +672,9 @@ async function runPipeline(
       jobId,
       packageId: params.packageId,
       status: 'failed',
-      percent: 100,
+      percent: 0,
+      stageLabelAr: 'فشل',
+      stageLabelEn: 'Failed',
       triedProviders: [],
       messageAr: 'حدث خطأ أثناء معالجة الطلب.',
       messageEn: 'An error occurred while processing the download.',
