@@ -9,6 +9,7 @@ import {
   getStore,
   hashPassword,
   isAdminConfigured,
+  revokeAdminToken,
   saveStore,
   signAdminToken,
   verifyAdminCredential,
@@ -390,6 +391,7 @@ export function createApiRouter(): express.Router {
       configured,
       needsSetup: !configured && !hasEnvPassword,
       usingEnvPassword: hasEnvPassword,
+      turnstileRequiredForAdmin: false,
     });
   });
 
@@ -415,6 +417,7 @@ export function createApiRouter(): express.Router {
       res.status(400).json({ error: 'Admin password has not been claimed yet.', needsSetup: true });
       return;
     }
+    // Admin login intentionally does not depend on Turnstile when TURNSTILE_SECRET_KEY is absent
     const { password } = req.body as { password?: unknown };
     if (typeof password !== 'string' || !password) {
       res.status(400).json({ error: 'Password is required.' });
@@ -426,6 +429,15 @@ export function createApiRouter(): express.Router {
     }
     const token = signAdminToken();
     res.json({ token });
+  });
+
+  router.post('/admin/logout', (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (token) {
+      revokeAdminToken(token);
+    }
+    res.json({ ok: true });
   });
 
   router.get('/admin/dashboard', requireAdmin, async (_req, res) => {

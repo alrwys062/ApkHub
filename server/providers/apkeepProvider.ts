@@ -4,6 +4,7 @@ import type { ApkProvider, ProviderDownloadContext, ProviderDownloadResult } fro
 import { finalizeDownloadedArtifacts } from '../utils/bundler.ts';
 
 const execFileAsync = promisify(execFile);
+const DEFAULT_APKEEP_SOURCE = 'apk-pure';
 
 async function hasBinary(name: string): Promise<boolean> {
   try {
@@ -27,13 +28,14 @@ export const apkeepProvider: ApkProvider = {
     if (!installed) {
       return {
         success: false,
-        error: 'apkeep binary is not installed in this runtime (available in Docker image).',
+        error: 'Binary "apkeep" is not installed in this runtime (installed inside Docker image).',
       };
     }
 
-    const sourcesToTry = ['apk-pure', 'f-droid', 'huawei-app-gallery'];
+    // Default source is strictly apk-pure, followed by fallback sources
+    const sourcesToTry = [DEFAULT_APKEEP_SOURCE, 'huawei-app-gallery', 'f-droid'];
     if (process.env.APKEEP_PLAY_EMAIL && process.env.APKEEP_PLAY_TOKEN) {
-      sourcesToTry.unshift('google-play');
+      sourcesToTry.splice(1, 0, 'google-play');
     }
 
     const childEnv: NodeJS.ProcessEnv = { ...process.env };
@@ -42,14 +44,19 @@ export const apkeepProvider: ApkProvider = {
       childEnv.HTTPS_PROXY = ctx.proxyUrl;
     }
 
-    let lastError = 'apkeep could not download from any configured source.';
+    const subErrors: string[] = [];
 
     for (let i = 0; i < sourcesToTry.length; i += 1) {
+      if (ctx.signal.aborted) {
+        subErrors.push('Aborted due to 30s provider timeout');
+        break;
+      }
+
       const source = sourcesToTry[i];
       ctx.onProgress(
-        20 + i * 12,
-        `جاري المحاولة عبر apkeep (${source})...`,
-        `Trying apkeep source (${source})...`,
+        20 + i * 8,
+        `جاري المحاولة عبر apkeep (المصدر: ${source})...`,
+        `Trying apkeep (source: ${source})...`,
       );
 
       const args = ['-a', ctx.packageId, '-d', source, ctx.workDir];
@@ -60,7 +67,8 @@ export const apkeepProvider: ApkProvider = {
       try {
         await execFileAsync('apkeep', args, {
           env: childEnv,
-          timeout: 120_000,
+          timeout: 30_000,
+          signal: ctx.signal,
           maxBuffer: 1024 * 1024 * 4,
         });
 
@@ -81,11 +89,16 @@ export const apkeepProvider: ApkProvider = {
             splitCount: bundled.splitCount,
           };
         }
+        subErrors.push(`${source}: completed without APK/XAPK output`);
       } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
+        const reason = err instanceof Error ? err.message : String(err);
+        subErrors.push(`${source}: ${reason}`);
       }
     }
 
-    return { success: false, error: lastError };
+    return {
+      success: false,
+      error: `apkeep failed across [${sourcesToTry.join(', ')}] — ${subErrors.join(' ; ')}`,
+    };
   },
 };

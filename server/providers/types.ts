@@ -10,6 +10,7 @@ export interface ProviderDownloadContext {
   preferredFormat: PackageFormat;
   workDir: string;
   proxyUrl: string;
+  signal: AbortSignal;
   onProgress: (percent: number, messageAr: string, messageEn: string) => void;
 }
 

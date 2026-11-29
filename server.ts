@@ -24,6 +24,11 @@ async function startServer(): Promise<void> {
   // Start 24-hour automatic cache cleanup job
   startCacheCleanupScheduler();
 
+  // Root healthcheck endpoint for Render / Railway / Docker
+  app.get('/health', (_req, res) => {
+    res.status(200).type('text/plain').send('OK');
+  });
+
   // Mount API routes
   app.use('/api', createApiRouter());
 

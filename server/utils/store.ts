@@ -8,8 +8,16 @@ import type {
   ReportEntry,
 } from '../../shared/types.ts';
 
+export interface PersistedAdminSession {
+  jti: string;
+  iat: number;
+  exp: number;
+}
+
 export interface StoreSchema {
   adminPasswordHash: string | null;
+  jwtSigningSecret: string;
+  adminSessions: PersistedAdminSession[];
   providers: ProviderConfig[];
   blockedPackages: BlockedPackageEntry[];
   stats: {
@@ -34,18 +42,15 @@ export interface StoreSchema {
 const DATA_DIR = path.resolve(process.cwd(), 'server', 'data');
 const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
 
-const SESSION_SIGNING_SECRET =
-  process.env.ADMIN_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
-
 const DEFAULT_PROVIDERS: ProviderConfig[] = [
   {
     id: 'apkeep',
     name: 'apkeep',
-    descriptionAr: 'أداة Rust عالية السرعة تدعم Google Play و APKPure و F-Droid و Huawei AppGallery',
-    descriptionEn: 'Fast Rust downloader supporting Google Play, APKPure, F-Droid & Huawei AppGallery',
+    descriptionAr: 'أداة Rust عالية السرعة (المصدر الافتراضي APKPure ثم AppGallery و F-Droid و Google Play)',
+    descriptionEn: 'Fast Rust downloader (defaults to APKPure, then AppGallery, F-Droid & Google Play)',
     enabled: true,
     priority: 1,
-    sourcesLabel: 'Google Play · APKPure · F-Droid · AppGallery',
+    sourcesLabel: 'APKPure (Default) · AppGallery · F-Droid · Google Play',
   },
   {
     id: 'gplayapi',
@@ -80,6 +85,8 @@ function createDefaultStore(): StoreSchema {
   const envTtl = Number(process.env.CACHE_TTL_HOURS);
   return {
     adminPasswordHash: null,
+    jwtSigningSecret: crypto.randomBytes(32).toString('hex'),
+    adminSessions: [],
     providers: DEFAULT_PROVIDERS.map((p) => ({ ...p })),
     blockedPackages: [],
     stats: {
@@ -115,8 +122,18 @@ function loadStoreFromDisk(): StoreSchema {
     const raw = fs.readFileSync(STORE_PATH, 'utf8');
     const parsed = JSON.parse(raw) as Partial<StoreSchema>;
     const defaults = createDefaultStore();
-    return {
+    const now = Date.now();
+    const validSessions = Array.isArray(parsed.adminSessions)
+      ? parsed.adminSessions.filter((s) => s && typeof s.jti === 'string' && typeof s.exp === 'number' && s.exp > now)
+      : [];
+
+    const loaded: StoreSchema = {
       adminPasswordHash: parsed.adminPasswordHash ?? null,
+      jwtSigningSecret:
+        typeof parsed.jwtSigningSecret === 'string' && parsed.jwtSigningSecret.length >= 32
+          ? parsed.jwtSigningSecret
+          : defaults.jwtSigningSecret,
+      adminSessions: validSessions,
       providers:
         Array.isArray(parsed.providers) && parsed.providers.length > 0
           ? parsed.providers
@@ -131,6 +148,11 @@ function loadStoreFromDisk(): StoreSchema {
       errorLogs: Array.isArray(parsed.errorLogs) ? parsed.errorLogs : [],
       reports: Array.isArray(parsed.reports) ? parsed.reports : [],
     };
+
+    if (!parsed.jwtSigningSecret) {
+      fs.writeFileSync(STORE_PATH, JSON.stringify(loaded, null, 2), 'utf8');
+    }
+    return loaded;
   } catch {
     return createDefaultStore();
   }
@@ -199,30 +221,64 @@ export function isAdminConfigured(): boolean {
   return Boolean(process.env.ADMIN_PASSWORD?.trim() || storeState.adminPasswordHash);
 }
 
+function getJwtSecret(): string {
+  return (
+    process.env.JWT_SECRET?.trim() ||
+    process.env.ADMIN_SESSION_SECRET?.trim() ||
+    storeState.jwtSigningSecret
+  );
+}
+
+/**
+ * Issues an HS256 JWT token and persists the session record (`jti`, `iat`, `exp`) in store.json
+ * so sessions remain valid across server restarts and can be revoked on logout.
+ */
 export function signAdminToken(): string {
-  const payload = {
-    role: 'admin',
-    iat: Date.now(),
-    exp: Date.now() + 12 * 60 * 60 * 1000, // 12 hours
-    jti: crypto.randomUUID(),
-  };
-  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', SESSION_SIGNING_SECRET)
-    .update(encoded)
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expSec = nowSec + 12 * 60 * 60; // 12 hours
+  const jti = crypto.randomUUID();
+
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' }), 'utf8').toString('base64url');
+  const payload = Buffer.from(
+    JSON.stringify({
+      sub: 'admin',
+      role: 'admin',
+      iat: nowSec,
+      exp: expSec,
+      jti,
+    }),
+    'utf8',
+  ).toString('base64url');
+
+  const signingInput = `${header}.${payload}`;
+  const signature = crypto
+    .createHmac('sha256', getJwtSecret())
+    .update(signingInput)
     .digest('base64url');
-  return `${encoded}.${sig}`;
+
+  const nowMs = nowSec * 1000;
+  storeState.adminSessions = storeState.adminSessions
+    .filter((s) => s.exp > nowMs)
+    .slice(0, 50);
+  storeState.adminSessions.push({
+    jti,
+    iat: nowMs,
+    exp: expSec * 1000,
+  });
+  saveStore();
+
+  return `${signingInput}.${signature}`;
 }
 
 export function verifyAdminToken(token: string): boolean {
   const parts = token.split('.');
-  if (parts.length !== 2) return false;
-  const [encoded, sig] = parts;
-  if (!encoded || !sig) return false;
+  if (parts.length !== 3) return false;
+  const [header, payloadB64, sig] = parts;
+  if (!header || !payloadB64 || !sig) return false;
 
   const expectedSig = crypto
-    .createHmac('sha256', SESSION_SIGNING_SECRET)
-    .update(encoded)
+    .createHmac('sha256', getJwtSecret())
+    .update(`${header}.${payloadB64}`)
     .digest('base64url');
 
   const a = Buffer.from(sig, 'utf8');
@@ -232,12 +288,36 @@ export function verifyAdminToken(token: string): boolean {
   }
 
   try {
-    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as {
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
       role?: string;
       exp?: number;
+      jti?: string;
     };
-    return payload.role === 'admin' && typeof payload.exp === 'number' && payload.exp > Date.now();
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (payload.role !== 'admin' || typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+      return false;
+    }
+    if (!payload.jti) return false;
+    const activeSession = storeState.adminSessions.find(
+      (s) => s.jti === payload.jti && s.exp > Date.now(),
+    );
+    return Boolean(activeSession);
   } catch {
     return false;
+  }
+}
+
+export function revokeAdminToken(token: string): void {
+  const parts = token.split('.');
+  if (parts.length !== 3) return;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      jti?: string;
+    };
+    if (!payload.jti) return;
+    storeState.adminSessions = storeState.adminSessions.filter((s) => s.jti !== payload.jti);
+    saveStore();
+  } catch {
+    // ignore malformed token on logout
   }
 }

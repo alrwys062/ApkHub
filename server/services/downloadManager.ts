@@ -134,6 +134,7 @@ async function runPipeline(
       throw new Error('No download providers are currently enabled in Admin settings.');
     }
 
+    const PROVIDER_TIMEOUT_MS = 30_000;
     const proxyUrl = resolveProxyUrlForCountry(params.country, store.proxies);
     const triedProviders: string[] = [];
     const providerErrors: string[] = [];
@@ -151,36 +152,67 @@ async function runPipeline(
         percent: Math.min(80, 15 + triedProviders.length * 16),
         activeProvider: provider.id,
         triedProviders: [...triedProviders],
-        messageAr: `جاري محاولة السحب عبر ${provider.name}...`,
-        messageEn: `Attempting download via ${provider.name}...`,
+        messageAr: `جاري محاولة السحب عبر ${provider.name} (مهلة 30 ثانية)...`,
+        messageEn: `Attempting download via ${provider.name} (30s timeout)...`,
       });
 
       const providerSubDir = resolveConfinedPath(workDir, provider.id);
       fs.mkdirSync(providerSubDir, { recursive: true });
 
-      const result = await provider.download({
-        packageId: params.packageId,
-        appTitle: params.appTitle,
-        arch: params.arch,
-        androidApi: params.androidApi,
-        country: params.country,
-        deviceProfileId: params.deviceProfileId,
-        preferredFormat: params.preferredFormat,
-        workDir: providerSubDir,
-        proxyUrl,
-        onProgress: (percent, messageAr, messageEn) => {
-          emitJobEvent(jobId, {
-            jobId,
-            packageId: params.packageId,
-            status: 'fetching',
-            percent,
-            activeProvider: provider.id,
-            triedProviders: [...triedProviders],
-            messageAr,
-            messageEn,
+      const controller = new AbortController();
+      let timedOut = false;
+      let timerId: ReturnType<typeof setTimeout> | undefined;
+
+      const timeoutPromise = new Promise<{ success: false; error: string }>((resolve) => {
+        timerId = setTimeout(() => {
+          timedOut = true;
+          controller.abort(new Error('Provider exceeded 30-second timeout'));
+          resolve({
+            success: false,
+            error: `Timed out after 30s (${provider.name} did not complete within 30 seconds).`,
           });
-        },
+        }, PROVIDER_TIMEOUT_MS);
       });
+
+      let result;
+      try {
+        result = await Promise.race([
+          provider.download({
+            packageId: params.packageId,
+            appTitle: params.appTitle,
+            arch: params.arch,
+            androidApi: params.androidApi,
+            country: params.country,
+            deviceProfileId: params.deviceProfileId,
+            preferredFormat: params.preferredFormat,
+            workDir: providerSubDir,
+            proxyUrl,
+            signal: controller.signal,
+            onProgress: (percent, messageAr, messageEn) => {
+              if (!timedOut) {
+                emitJobEvent(jobId, {
+                  jobId,
+                  packageId: params.packageId,
+                  status: 'fetching',
+                  percent,
+                  activeProvider: provider.id,
+                  triedProviders: [...triedProviders],
+                  messageAr,
+                  messageEn,
+                });
+              }
+            },
+          }),
+          timeoutPromise,
+        ]);
+      } catch (err) {
+        result = {
+          success: false as const,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        if (timerId) clearTimeout(timerId);
+      }
 
       if (result.success && result.filePath && result.filename) {
         emitJobEvent(jobId, {
@@ -237,13 +269,16 @@ async function runPipeline(
         return;
       }
 
-      const errMsg = result.error || 'Unknown provider failure';
-      providerErrors.push(`${provider.id}: ${errMsg}`);
+      const rawErr = result.error || 'Unknown provider failure';
+      const categoryTag = timedOut ? '[TIMEOUT 30s]' : '[FAILED]';
+      const formattedReason = `${categoryTag} ${provider.name}: ${rawErr}`;
+      providerErrors.push(formattedReason);
+
       appendLog({
-        level: 'warn',
+        level: timedOut ? 'error' : 'warn',
         source: `provider:${provider.id}`,
         packageId: params.packageId,
-        message: errMsg,
+        message: formattedReason,
       });
     }
 
@@ -253,7 +288,7 @@ async function runPipeline(
       level: 'error',
       source: 'download-pipeline',
       packageId: params.packageId,
-      message: `All enabled providers failed: ${summaryError}`,
+      message: `All enabled providers failed for ${params.packageId} — ${summaryError}`,
     });
 
     emitJobEvent(jobId, {

@@ -51,7 +51,8 @@ export const gplaycliProvider: ApkProvider = {
     try {
       await execFileAsync('gplaycli', args, {
         env: childEnv,
-        timeout: 120_000,
+        timeout: 30_000,
+        signal: ctx.signal,
         maxBuffer: 1024 * 1024 * 4,
       });
 

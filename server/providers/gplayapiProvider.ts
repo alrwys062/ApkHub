@@ -16,6 +16,7 @@ interface DispenserAuthResponse {
 async function fetchAuroraDispenserToken(
   userAgent: string,
   proxyUrl: string,
+  parentSignal: AbortSignal,
 ): Promise<DispenserAuthResponse | null> {
   const dispenserUrl = process.env.AURORA_DISPENSER_URL?.trim() || 'https://auroraoss.com/api/auth';
   const dispatcher = createProxyDispatcher(proxyUrl);
@@ -35,7 +36,7 @@ async function fetchAuroraDispenserToken(
         'Build.MODEL': 'Pixel 8 Pro',
         'Platforms': 'arm64-v8a,armeabi-v7a,armeabi',
       }),
-      signal: AbortSignal.timeout(12_000),
+      signal: AbortSignal.any([parentSignal, AbortSignal.timeout(12_000)]),
     });
     if (!res.ok) return null;
     const json = (await res.json()) as DispenserAuthResponse;
@@ -68,11 +69,13 @@ export const gplayapiProvider: ApkProvider = {
       'Requesting anonymous session via Aurora Dispenser (gplayapi)...',
     );
 
-    const auth = await fetchAuroraDispenserToken(profile.userAgent, ctx.proxyUrl);
+    const auth = await fetchAuroraDispenserToken(profile.userAgent, ctx.proxyUrl, ctx.signal);
     if (!auth?.authToken || !auth?.gsfId) {
       return {
         success: false,
-        error: 'Aurora dispenser could not issue an anonymous gplayapi session token right now.',
+        error: ctx.signal.aborted
+          ? 'Timed out after 30s while requesting anonymous session from Aurora dispenser.'
+          : 'Aurora dispenser could not issue an anonymous gplayapi session token (service unavailable or rate-limited).',
       };
     }
 
@@ -96,7 +99,7 @@ export const gplayapiProvider: ApkProvider = {
       const detailsRes = await undiciFetch(detailsUrl, {
         dispatcher,
         headers,
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(15_000)]),
       });
 
       if (!detailsRes.ok) {
@@ -121,7 +124,7 @@ export const gplayapiProvider: ApkProvider = {
       for (const dlUrl of downloadUrls.slice(0, 5)) {
         const fileRes = await undiciFetch(dlUrl, {
           dispatcher,
-          signal: AbortSignal.timeout(60_000),
+          signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(25_000)]),
         });
         if (!fileRes.ok) continue;
         const arrBuf = Buffer.from(await fileRes.arrayBuffer());

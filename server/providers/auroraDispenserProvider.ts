@@ -31,22 +31,28 @@ export const auroraDispenserProvider: ApkProvider = {
       'Checking F-Droid verified repo & Aurora Dispenser...',
     );
 
+    let fdroidReason = 'Not published on F-Droid';
+
     // 1. Try direct verified F-Droid repo API first for open-source packages
     try {
       const fdroidApi = `https://f-droid.org/api/v1/packages/${encodeURIComponent(ctx.packageId)}`;
       const apiRes = await undiciFetch(fdroidApi, {
         dispatcher,
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(10_000)]),
       });
 
-      if (apiRes.ok) {
+      if (!apiRes.ok) {
+        fdroidReason = `F-Droid API returned HTTP ${apiRes.status}`;
+      } else {
         const data = (await apiRes.json()) as {
           suggestedVersionCode?: number;
           packages?: Array<{ versionCode?: number; versionName?: string }>;
         };
         const versionCode = data.suggestedVersionCode || data.packages?.[0]?.versionCode;
 
-        if (versionCode) {
+        if (!versionCode) {
+          fdroidReason = 'F-Droid returned no suggestedVersionCode';
+        } else {
           const apkUrl = `https://f-droid.org/repo/${encodeURIComponent(ctx.packageId)}_${versionCode}.apk`;
           ctx.onProgress(
             84,
@@ -56,10 +62,12 @@ export const auroraDispenserProvider: ApkProvider = {
 
           const apkRes = await undiciFetch(apkUrl, {
             dispatcher,
-            signal: AbortSignal.timeout(90_000),
+            signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(25_000)]),
           });
 
-          if (apkRes.ok) {
+          if (!apkRes.ok) {
+            fdroidReason = `F-Droid APK download returned HTTP ${apkRes.status}`;
+          } else {
             const outFile = path.join(ctx.workDir, `${ctx.packageId}.apk`);
             const buffer = Buffer.from(await apkRes.arrayBuffer());
             if (buffer.byteLength > 1024) {
@@ -81,11 +89,19 @@ export const auroraDispenserProvider: ApkProvider = {
                 };
               }
             }
+            fdroidReason = 'F-Droid APK payload was empty or invalid';
           }
         }
       }
-    } catch {
-      // Continue to Aurora Dispenser check
+    } catch (err) {
+      fdroidReason = err instanceof Error ? err.message : 'F-Droid request failed';
+    }
+
+    if (ctx.signal.aborted) {
+      return {
+        success: false,
+        error: `Timed out after 30s (${fdroidReason}).`,
+      };
     }
 
     // 2. Contact Aurora Store Dispenser API for anonymous account status
@@ -103,24 +119,24 @@ export const auroraDispenserProvider: ApkProvider = {
           'Build.MODEL': profile.model,
           'Build.MANUFACTURER': profile.manufacturer,
         }),
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(10_000)]),
       });
 
       if (res.ok) {
         return {
           success: false,
-          error:
-            'Aurora Dispenser issued an anonymous session, but Play binary tools (apkeep/gplaycli) are required for direct Google Play CDN streaming. Use "Open in Aurora Store" or Alternative Sources below.',
+          error: `${fdroidReason}; Aurora Dispenser issued an anonymous session, but Play binary tools (apkeep/gplaycli) are required for direct Google Play CDN streaming.`,
         };
       }
       return {
         success: false,
-        error: `Aurora Dispenser returned HTTP ${res.status}. Try Aurora Store Android app or Alternative Sources.`,
+        error: `${fdroidReason}; Aurora Dispenser returned HTTP ${res.status}.`,
       };
     } catch (err) {
+      const dispErr = err instanceof Error ? err.message : 'Aurora Dispenser unreachable';
       return {
         success: false,
-        error: err instanceof Error ? err.message : 'Aurora Dispenser unreachable.',
+        error: `${fdroidReason}; Aurora Dispenser failed: ${dispErr}.`,
       };
     }
   },
