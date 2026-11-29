@@ -1,0 +1,489 @@
+import { useState } from 'react';
+import {
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  Flag,
+  HardDrive,
+  Package,
+  ShieldCheck,
+  Smartphone,
+  Star,
+  X,
+} from 'lucide-react';
+import type { AppMetadata, ArchType, DownloadJobEvent, PackageFormat } from '../../shared/types';
+import { ANDROID_VERSIONS } from '../../shared/deviceProfiles';
+import type { Lang } from '../i18n/translations';
+import { TRANSLATIONS } from '../i18n/translations';
+import {
+  buildAuroraAndroidIntentUrl,
+  buildAuroraMarketUrl,
+  formatBytes,
+} from '../utils/packageParser';
+import { TurnstileWidget } from './TurnstileWidget';
+
+interface AppResultCardProps {
+  lang: Lang;
+  app: AppMetadata | null;
+  loading: boolean;
+  error: string | null;
+  arch: ArchType;
+  setArch: (arch: ArchType) => void;
+  androidApi: number;
+  setAndroidApi: (api: number) => void;
+  format: PackageFormat;
+  setFormat: (format: PackageFormat) => void;
+  turnstileSiteKey: string;
+  onTurnstileToken: (token: string) => void;
+  downloadJob: DownloadJobEvent | null;
+  isDownloading: boolean;
+  onStartDownload: () => void;
+  onOpenReport: (packageId: string) => void;
+}
+
+export function AppResultCard({
+  lang,
+  app,
+  loading,
+  error,
+  arch,
+  setArch,
+  androidApi,
+  setAndroidApi,
+  format,
+  setFormat,
+  turnstileSiteKey,
+  onTurnstileToken,
+  downloadJob,
+  isDownloading,
+  onStartDownload,
+  onOpenReport,
+}: AppResultCardProps) {
+  const t = TRANSLATIONS[lang];
+  const [iconBroken, setIconBroken] = useState(false);
+  const [copiedSha, setCopiedSha] = useState(false);
+  const [zoomedShot, setZoomedShot] = useState<string | null>(null);
+
+  const handleCopySha = async (sha: string) => {
+    try {
+      await navigator.clipboard.writeText(sha);
+      setCopiedSha(true);
+      setTimeout(() => setCopiedSha(false), 1800);
+    } catch {
+      // ignore clipboard restrictions
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="apk-surface-card rounded-3xl p-6 sm:p-7">
+        <div className="flex items-center gap-4">
+          <div className="h-20 w-20 shrink-0 animate-pulse rounded-2xl bg-violet-500/20" />
+          <div className="flex-1 space-y-2.5">
+            <div className="h-6 w-2/3 animate-pulse rounded-lg bg-violet-400/20" />
+            <div className="h-4 w-1/2 animate-pulse rounded-lg bg-indigo-400/15" />
+            <div className="h-4 w-1/3 animate-pulse rounded-lg bg-blue-400/15" />
+          </div>
+        </div>
+        <div className="mt-6 space-y-2 rounded-2xl border border-violet-400/15 bg-[#0e0a26]/70 p-4">
+          <div className="flex items-center gap-3 text-sm font-semibold text-blue-300">
+            <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-blue-400 border-t-transparent" />
+            <span>{t.loadingTitle}</span>
+          </div>
+          <p className="text-xs leading-relaxed text-slate-400">{t.loadingSubtitle}</p>
+        </div>
+        <div className="mt-5 grid grid-cols-3 gap-3">
+          <div className="h-10 animate-pulse rounded-xl bg-violet-500/15" />
+          <div className="h-10 animate-pulse rounded-xl bg-violet-500/15" />
+          <div className="h-10 animate-pulse rounded-xl bg-violet-500/15" />
+        </div>
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="apk-surface-card rounded-3xl border-rose-500/35 p-6 sm:p-7">
+        <div className="flex items-start gap-3">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-rose-500/15 text-rose-300">
+            <ShieldCheck className="h-5 w-5" />
+          </div>
+          <div className="space-y-1.5">
+            <h3 className="text-base font-bold text-rose-200">
+              {lang === 'ar' ? 'تعذّر متابعة الطلب' : 'Request Blocked or Not Found'}
+            </h3>
+            <p className="text-sm leading-relaxed text-slate-200">{error}</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!app) {
+    return (
+      <div className="apk-surface-card rounded-3xl p-6 sm:p-7">
+        <div className="flex items-center gap-4">
+          <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-2xl bg-gradient-to-br from-violet-600/30 to-blue-600/30 p-2">
+            <img
+              src="/assets/aistudio/apk-hub-icon-rounded_cd33fe83.png"
+              alt="APK Hub"
+              className="h-full w-full rounded-xl object-cover"
+              referrerPolicy="no-referrer"
+            />
+          </div>
+          <div>
+            <h2 className="text-lg font-bold text-white">{t.emptyCardTitle}</h2>
+            <p className="mt-1 text-sm leading-relaxed text-slate-300">{t.emptyCardDesc}</p>
+          </div>
+        </div>
+
+        <div className="mt-6 grid grid-cols-2 gap-3 border-t border-violet-400/15 pt-5 text-xs text-slate-300 sm:grid-cols-3">
+          <div className="rounded-xl bg-[#110c2e]/70 p-3">
+            <div className="font-semibold text-white">APK & Split XAPK</div>
+            <div className="mt-0.5 text-slate-400">
+              {lang === 'ar' ? 'تجميع تلقائي + OBB' : 'Auto-bundled + OBB'}
+            </div>
+          </div>
+          <div className="rounded-xl bg-[#110c2e]/70 p-3">
+            <div className="font-semibold text-white">SHA256 Verified</div>
+            <div className="mt-0.5 text-slate-400">
+              {lang === 'ar' ? 'بصمة تحقق لكل ملف' : 'Per-file checksum'}
+            </div>
+          </div>
+          <div className="col-span-2 rounded-xl bg-[#110c2e]/70 p-3 sm:col-span-1">
+            <div className="font-semibold text-white">24h Smart Cache</div>
+            <div className="mt-0.5 text-slate-400">
+              {lang === 'ar' ? 'تنظيف تلقائي كل 24س' : 'Auto-purged every 24h'}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const activeSha = downloadJob?.result?.sha256 || app.cachedAvailable?.sha256 || '';
+  const activeDownloadUrl = downloadJob?.result?.downloadUrl || '';
+  const activeFilename = downloadJob?.result?.filename || '';
+
+  return (
+    <div className="apk-surface-card rounded-3xl p-6 sm:p-7">
+      {/* Header Row: Icon + App Name + Clean Unboxed Metadata */}
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+        <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-2xl border border-violet-400/20 bg-[#120d31]">
+          {app.icon && !iconBroken ? (
+            <img
+              src={app.icon}
+              alt={app.title}
+              className="h-full w-full object-cover"
+              referrerPolicy="no-referrer"
+              onError={() => setIconBroken(true)}
+            />
+          ) : (
+            <Package className="h-9 w-9 text-violet-300" />
+          )}
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-start justify-between gap-3">
+            <h2 className="truncate text-xl font-extrabold text-white" title={app.title}>
+              {app.title}
+            </h2>
+            <button
+              type="button"
+              onClick={() => onOpenReport(app.packageId)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-violet-400/20 px-2.5 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-rose-400/40 hover:text-rose-200 whitespace-nowrap"
+            >
+              <Flag className="h-3.5 w-3.5" />
+              <span>{t.reportBtn}</span>
+            </button>
+          </div>
+
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-300">
+            <span className="font-medium text-violet-200">{app.developer}</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono text-slate-300" dir="ltr">
+              {app.packageId}
+            </span>
+          </div>
+
+          {/* Unboxed typographic metadata strip with tabular numerals */}
+          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-medium text-slate-200 tabular-nums">
+            <span className="font-bold text-emerald-400">{t.freeBadge}</span>
+            <span aria-hidden="true" className="text-slate-500">
+              ·
+            </span>
+            <span>v{app.version}</span>
+            <span aria-hidden="true" className="text-slate-500">
+              ·
+            </span>
+            <span>{app.size}</span>
+            <span aria-hidden="true" className="text-slate-500">
+              ·
+            </span>
+            <span>{app.androidRequired}</span>
+            <span aria-hidden="true" className="text-slate-500">
+              ·
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <Star className="h-3.5 w-3.5 text-amber-400" />
+              {app.rating}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Controls: Architecture, Android API & Format */}
+      <div className="mt-5 grid grid-cols-1 gap-3 border-t border-violet-400/15 pt-5 sm:grid-cols-2">
+        <div>
+          <label className="mb-1.5 block text-xs font-semibold text-slate-300">{t.archLabel}</label>
+          <div className="grid grid-cols-2 gap-2">
+            {(['arm64-v8a', 'armeabi-v7a'] as const).map((item) => (
+              <button
+                key={item}
+                type="button"
+                onClick={() => setArch(item)}
+                className={`rounded-xl border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  arch === item
+                    ? 'border-blue-400 bg-blue-600/25 text-white'
+                    : 'border-violet-400/20 bg-[#120d30]/70 text-slate-300 hover:border-violet-300/40'
+                }`}
+              >
+                {item}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <label htmlFor="android-api-select" className="mb-1.5 block text-xs font-semibold text-slate-300">
+            {t.androidVerLabel}
+          </label>
+          <select
+            id="android-api-select"
+            value={androidApi}
+            onChange={(e) => setAndroidApi(Number(e.target.value))}
+            className="w-full rounded-xl border border-violet-400/20 bg-[#120d30] px-3 py-2 text-xs font-medium text-white outline-none focus:border-blue-400"
+          >
+            {ANDROID_VERSIONS.map((v) => (
+              <option key={v.api} value={v.api}>
+                {v.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="sm:col-span-2">
+          <label className="mb-1.5 block text-xs font-semibold text-slate-300">{t.formatLabel}</label>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setFormat('apk')}
+              className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                format === 'apk'
+                  ? 'border-violet-400 bg-violet-600/30 text-white'
+                  : 'border-violet-400/20 bg-[#120d30]/70 text-slate-300 hover:border-violet-300/40'
+              }`}
+            >
+              <Smartphone className="h-3.5 w-3.5" />
+              <span>{t.formatApk}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setFormat('xapk')}
+              className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                format === 'xapk'
+                  ? 'border-violet-400 bg-violet-600/30 text-white'
+                  : 'border-violet-400/20 bg-[#120d30]/70 text-slate-300 hover:border-violet-300/40'
+              }`}
+            >
+              <HardDrive className="h-3.5 w-3.5" />
+              <span>{t.formatXapk}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Turnstile Captcha if configured */}
+      {turnstileSiteKey && (
+        <div className="mt-4">
+          <TurnstileWidget siteKey={turnstileSiteKey} onToken={onTurnstileToken} />
+        </div>
+      )}
+
+      {/* Primary Action Row: Download APK + Aurora Store */}
+      <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <button
+          type="button"
+          onClick={onStartDownload}
+          disabled={isDownloading}
+          className="apk-download-btn flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 py-3 text-sm font-bold text-white shadow-lg shadow-emerald-950/40 disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
+        >
+          <Download className="h-4 w-4 shrink-0" />
+          <span>{isDownloading ? t.downloadingBtn : t.downloadBtn}</span>
+        </button>
+
+        <a
+          href={buildAuroraMarketUrl(app.packageId)}
+          className="flex min-h-[44px] items-center justify-center gap-2 rounded-2xl border border-violet-400/45 bg-[#16103a]/80 px-5 py-3 text-sm font-bold text-violet-100 transition-colors hover:border-violet-300 hover:bg-violet-600/20 whitespace-nowrap"
+        >
+          <ExternalLink className="h-4 w-4 shrink-0" />
+          <span>{t.auroraOpenBtn}</span>
+        </a>
+      </div>
+
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+        <a
+          href={buildAuroraAndroidIntentUrl(app.packageId)}
+          className="underline decoration-violet-400/40 underline-offset-4 hover:text-violet-200"
+        >
+          {t.auroraIntentBtn}
+        </a>
+        {app.cachedAvailable && (
+          <span className="text-emerald-300 tabular-nums">
+            {t.cached24h} · {formatBytes(app.cachedAvailable.sizeBytes)}
+          </span>
+        )}
+      </div>
+
+      {/* Live SSE Download Progress & SHA256 Output */}
+      {downloadJob && (
+        <div className="mt-5 rounded-2xl border border-violet-400/20 bg-[#0d0923]/85 p-4">
+          <div className="flex items-center justify-between text-xs font-semibold">
+            <span className="text-slate-200">
+              {lang === 'ar' ? downloadJob.messageAr : downloadJob.messageEn}
+            </span>
+            <span className="font-mono text-blue-300 tabular-nums">{downloadJob.percent}%</span>
+          </div>
+
+          <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+            <div
+              className={`h-full rounded-full transition-all duration-300 ${
+                downloadJob.status === 'failed'
+                  ? 'bg-rose-500'
+                  : downloadJob.status === 'completed'
+                    ? 'bg-emerald-500'
+                    : 'bg-gradient-to-r from-violet-500 to-blue-500'
+              }`}
+              style={{ width: `${downloadJob.percent}%` }}
+            />
+          </div>
+
+          {downloadJob.triedProviders.length > 0 && (
+            <div className="mt-2 text-[11px] text-slate-400">
+              {lang === 'ar' ? 'المصادر المجربة: ' : 'Tried providers: '}
+              <span className="font-mono text-slate-300">
+                {downloadJob.triedProviders.join(' → ')}
+              </span>
+            </div>
+          )}
+
+          {downloadJob.status === 'completed' && activeDownloadUrl && (
+            <div className="mt-4 flex flex-col gap-3 border-t border-violet-400/15 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-slate-300 tabular-nums">
+                  <span className="font-mono font-semibold text-white">{activeFilename}</span>
+                  {' · '}
+                  <span>{formatBytes(downloadJob.result?.sizeBytes || 0)}</span>
+                  {' · '}
+                  <span className="text-emerald-300">{downloadJob.result?.format}</span>
+                </div>
+                <a
+                  href={activeDownloadUrl}
+                  download={activeFilename}
+                  className="apk-primary-btn inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold text-white whitespace-nowrap"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>{t.saveFileBtn}</span>
+                </a>
+              </div>
+            </div>
+          )}
+
+          {downloadJob.status === 'failed' && downloadJob.errorDetails && (
+            <p className="mt-2 text-xs leading-relaxed text-amber-200/90">
+              {downloadJob.errorDetails}
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* SHA256 Checksum Bar */}
+      {activeSha && (
+        <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-violet-400/15 bg-[#0e0a25]/70 px-3.5 py-2.5 text-xs">
+          <div className="min-w-0">
+            <span className="font-semibold text-slate-400">{t.sha256Label}: </span>
+            <span className="block truncate font-mono text-emerald-300 tabular-nums" dir="ltr">
+              {activeSha}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleCopySha(activeSha)}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-violet-400/20 px-2.5 py-1 text-xs text-slate-200 hover:bg-violet-500/20"
+          >
+            {copiedSha ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+            <span>{copiedSha ? t.copied : t.copy}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Screenshots Strip */}
+      {app.screenshots.length > 0 && (
+        <div className="mt-5 border-t border-violet-400/15 pt-4">
+          <h3 className="mb-2.5 text-xs font-bold text-slate-300">{t.screenshotsTitle}</h3>
+          <div className="flex gap-3 overflow-x-auto pb-2">
+            {app.screenshots.map((shot, idx) => (
+              <button
+                key={`${shot}-${idx}`}
+                type="button"
+                onClick={() => setZoomedShot(shot)}
+                className="h-36 shrink-0 overflow-hidden rounded-xl border border-violet-400/20 bg-[#120d31] transition-transform hover:scale-[1.02]"
+              >
+                <img
+                  src={shot}
+                  alt={`${app.title} screenshot ${idx + 1}`}
+                  className="h-full w-auto object-cover"
+                  referrerPolicy="no-referrer"
+                />
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Description */}
+      {app.description && (
+        <div className="mt-4 border-t border-violet-400/15 pt-4">
+          <h3 className="mb-1.5 text-xs font-bold text-slate-300">{t.descriptionTitle}</h3>
+          <p className="line-clamp-3 text-xs leading-relaxed text-slate-300">{app.description}</p>
+        </div>
+      )}
+
+      {/* Screenshot Lightbox */}
+      {zoomedShot && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          onClick={() => setZoomedShot(null)}
+        >
+          <div className="relative max-h-[90vh] max-w-4xl" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={() => setZoomedShot(null)}
+              className="absolute -top-3 -right-3 flex h-9 w-9 items-center justify-center rounded-full bg-slate-900 text-white shadow-lg hover:bg-slate-800"
+              aria-label="Close"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <img
+              src={zoomedShot}
+              alt="Screenshot preview"
+              className="max-h-[85vh] rounded-2xl border border-violet-400/30 object-contain"
+              referrerPolicy="no-referrer"
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,59 @@
+{
+  "adminPasswordHash": null,
+  "providers": [
+    {
+      "id": "apkeep",
+      "name": "apkeep",
+      "descriptionAr": "أداة Rust عالية السرعة تدعم Google Play و APKPure و F-Droid و Huawei AppGallery",
+      "descriptionEn": "Fast Rust downloader supporting Google Play, APKPure, F-Droid & Huawei AppGallery",
+      "enabled": true,
+      "priority": 1,
+      "sourcesLabel": "Google Play · APKPure · F-Droid · AppGallery"
+    },
+    {
+      "id": "gplayapi",
+      "name": "gplayapi",
+      "descriptionAr": "بروتوكول Aurora Store لجلب تفاصيل التطبيق وتحميل الحزم بحساب مجهول",
+      "descriptionEn": "Aurora Store Finsky protocol for fetching metadata and anonymous APK/Split/OBB delivery",
+      "enabled": true,
+      "priority": 2,
+      "sourcesLabel": "Google Play Finsky (Anonymous)"
+    },
+    {
+      "id": "gplaycli",
+      "name": "gplaycli",
+      "descriptionAr": "عميل Python احتياطي لتحميل حزم Google Play عبر سطر الأوامر",
+      "descriptionEn": "Python CLI fallback provider for Google Play package retrieval",
+      "enabled": true,
+      "priority": 3,
+      "sourcesLabel": "Google Play CLI"
+    },
+    {
+      "id": "aurora-dispenser",
+      "name": "Aurora Dispenser & Public Repo",
+      "descriptionAr": "توليد جلسة Aurora مجهولة + التحقق من مستودعات F-Droid المباشرة",
+      "descriptionEn": "Aurora Store anonymous token dispenser & direct F-Droid verified repo fallback",
+      "enabled": true,
+      "priority": 4,
+      "sourcesLabel": "Aurora Dispenser · F-Droid Repo"
+    }
+  ],
+  "blockedPackages": [],
+  "stats": {
+    "totalLookups": 2,
+    "totalDownloads": 0,
+    "cacheHits": 0,
+    "blockedAttempts": 0,
+    "paidRejected": 0
+  },
+  "proxies": {
+    "defaultProxy": "",
+    "byCountry": {}
+  },
+  "cacheSettings": {
+    "ttlHours": 24,
+    "maxEntries": 150
+  },
+  "errorLogs": [],
+  "reports": []
+}

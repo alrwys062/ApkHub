@@ -1,0 +1,597 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import { ALTERNATIVE_SOURCES } from '../../shared/alternativeSources.ts';
+import { ANDROID_VERSIONS, DEVICE_PROFILES, SUPPORTED_COUNTRIES } from '../../shared/deviceProfiles.ts';
+import {
+  appendLog,
+  getStore,
+  hashPassword,
+  isAdminConfigured,
+  saveStore,
+  signAdminToken,
+  verifyAdminCredential,
+  verifyAdminToken,
+} from '../utils/store.ts';
+import { cleanupExpiredCache, getCacheEntryByKey, listCacheEntries } from '../utils/cache.ts';
+import { getProvidersAvailability } from '../providers/registry.ts';
+import { AppNotFoundError, lookupAppMetadata, PaidAppError } from '../services/playMetadata.ts';
+import { getJobRecord, startDownloadJob } from '../services/downloadManager.ts';
+import {
+  createRateLimiter,
+  extractAndValidatePackageId,
+  getClientIp,
+  sanitizeAndroidApi,
+  sanitizeArch,
+  sanitizeCountry,
+  sanitizeDeviceProfileId,
+  validateProxyUrl,
+  verifyTurnstileToken,
+} from '../utils/validation.ts';
+
+export function createApiRouter(): express.Router {
+  const router = express.Router();
+
+  const lookupLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 30,
+    message: 'Too many lookup requests from this IP. Please wait a minute.',
+  });
+
+  const downloadLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 12,
+    message: 'Download rate limit exceeded for this IP. Please try again shortly.',
+  });
+
+  const authLimiter = createRateLimiter({
+    windowMs: 15 * 60_000,
+    max: 20,
+    message: 'Too many authentication attempts. Please wait 15 minutes.',
+  });
+
+  const reportLimiter = createRateLimiter({
+    windowMs: 60 * 60_000,
+    max: 15,
+    message: 'Report submission limit reached. Please try again later.',
+  });
+
+  function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token || !verifyAdminToken(token)) {
+      res.status(401).json({ error: 'Unauthorized admin session.' });
+      return;
+    }
+    next();
+  }
+
+  router.get('/health', (_req, res) => {
+    res.json({ ok: true, timestamp: new Date().toISOString() });
+  });
+
+  router.get('/config', (_req, res) => {
+    const store = getStore();
+    res.json({
+      turnstileSiteKey: process.env.VITE_TURNSTILE_SITE_KEY?.trim() || '',
+      turnstileRequired: Boolean(process.env.TURNSTILE_SECRET_KEY?.trim()),
+      cacheTtlHours: store.cacheSettings.ttlHours,
+      providers: [...store.providers]
+        .sort((a, b) => a.priority - b.priority)
+        .map((p) => ({
+          id: p.id,
+          name: p.name,
+          enabled: p.enabled,
+          priority: p.priority,
+          sourcesLabel: p.sourcesLabel,
+        })),
+      countries: SUPPORTED_COUNTRIES,
+      deviceProfiles: DEVICE_PROFILES.map((d) => ({
+        id: d.id,
+        name: d.name,
+        defaultArch: d.defaultArch,
+        defaultSdk: d.defaultSdk,
+      })),
+      androidVersions: ANDROID_VERSIONS,
+      alternativeSources: ALTERNATIVE_SOURCES,
+    });
+  });
+
+  router.post('/lookup', lookupLimiter, async (req, res) => {
+    const { input, country, lang } = req.body as {
+      input?: unknown;
+      country?: unknown;
+      lang?: unknown;
+    };
+
+    const parsed = extractAndValidatePackageId(input);
+    if (!parsed.valid) {
+      res.status(400).json({ error: parsed.error, code: 'INVALID_PACKAGE_ID' });
+      return;
+    }
+
+    const store = getStore();
+    const blocked = store.blockedPackages.find(
+      (b) => b.packageId.toLowerCase() === parsed.packageId.toLowerCase(),
+    );
+    if (blocked) {
+      store.stats.blockedAttempts += 1;
+      saveStore();
+      res.status(403).json({
+        error: `This package (${parsed.packageId}) is blocked by administrator policy (${blocked.reason}).`,
+        code: 'PACKAGE_BLOCKED',
+      });
+      return;
+    }
+
+    const safeCountry = sanitizeCountry(country);
+    const safeLang = lang === 'en' ? 'en' : 'ar';
+
+    try {
+      store.stats.totalLookups += 1;
+      saveStore();
+      const metadata = await lookupAppMetadata({
+        packageId: parsed.packageId,
+        country: safeCountry,
+        lang: safeLang,
+      });
+      res.json({ app: metadata });
+    } catch (err) {
+      if (err instanceof PaidAppError) {
+        store.stats.paidRejected += 1;
+        saveStore();
+        res.status(403).json({
+          error:
+            safeLang === 'ar'
+              ? `عذراً، هذا التطبيق مدفوع (${err.priceText}). يدعم APK Hub التطبيقات والألعاب المجانية فقط ولا يوفر أي تجاوز للدفع.`
+              : `This is a paid app (${err.priceText}). APK Hub strictly supports free apps and games only.`,
+          code: 'PAID_APP_REJECTED',
+        });
+        return;
+      }
+      if (err instanceof AppNotFoundError) {
+        res.status(404).json({
+          error:
+            safeLang === 'ar'
+              ? `لم يتم العثور على الحزمة (${parsed.packageId}) في Google Play أو F-Droid. تحقق من اسم الحزمة أو جرب المصادر البديلة.`
+              : `Package "${parsed.packageId}" was not found on Google Play or F-Droid. Verify the package ID or check Alternative Sources.`,
+          code: 'APP_NOT_FOUND',
+          packageId: parsed.packageId,
+        });
+        return;
+      }
+
+      const msg = err instanceof Error ? err.message : String(err);
+      appendLog({
+        level: 'error',
+        source: 'lookup',
+        packageId: parsed.packageId,
+        message: msg,
+      });
+      res.status(502).json({
+        error: 'Failed to retrieve public store metadata.',
+        code: 'METADATA_FETCH_FAILED',
+      });
+    }
+  });
+
+  router.post('/download/start', downloadLimiter, async (req, res) => {
+    const { input, arch, androidApi, country, deviceProfileId, format, turnstileToken, lang } =
+      req.body as {
+        input?: unknown;
+        arch?: unknown;
+        androidApi?: unknown;
+        country?: unknown;
+        deviceProfileId?: unknown;
+        format?: unknown;
+        turnstileToken?: unknown;
+        lang?: unknown;
+      };
+
+    const parsed = extractAndValidatePackageId(input);
+    if (!parsed.valid) {
+      res.status(400).json({ error: parsed.error, code: 'INVALID_PACKAGE_ID' });
+      return;
+    }
+
+    const clientIp = getClientIp(req);
+    const captchaValid = await verifyTurnstileToken(turnstileToken, clientIp);
+    if (!captchaValid) {
+      res.status(403).json({
+        error: 'Captcha verification failed. Please complete the Turnstile check.',
+        code: 'CAPTCHA_FAILED',
+      });
+      return;
+    }
+
+    const store = getStore();
+    const blocked = store.blockedPackages.find(
+      (b) => b.packageId.toLowerCase() === parsed.packageId.toLowerCase(),
+    );
+    if (blocked) {
+      store.stats.blockedAttempts += 1;
+      saveStore();
+      res.status(403).json({
+        error: `Package ${parsed.packageId} is blocked (${blocked.reason}).`,
+        code: 'PACKAGE_BLOCKED',
+      });
+      return;
+    }
+
+    const safeCountry = sanitizeCountry(country);
+    const safeLang = lang === 'en' ? 'en' : 'ar';
+
+    // Mandatory server-side Free-Only check before triggering download
+    let appTitle = parsed.packageId;
+    try {
+      const meta = await lookupAppMetadata({
+        packageId: parsed.packageId,
+        country: safeCountry,
+        lang: safeLang,
+      });
+      appTitle = meta.title;
+      if (!meta.isFree) {
+        store.stats.paidRejected += 1;
+        saveStore();
+        res.status(403).json({
+          error: 'Paid apps are strictly rejected.',
+          code: 'PAID_APP_REJECTED',
+        });
+        return;
+      }
+    } catch (err) {
+      if (err instanceof PaidAppError) {
+        store.stats.paidRejected += 1;
+        saveStore();
+        res.status(403).json({
+          error:
+            safeLang === 'ar'
+              ? `هذا التطبيق مدفوع (${err.priceText}) ولا يمكن تحميله.`
+              : `Paid app (${err.priceText}) rejected. Free apps only.`,
+          code: 'PAID_APP_REJECTED',
+        });
+        return;
+      }
+      // If lookup fails transiently, still allow F-Droid/apkeep if package exists on alternative mirror,
+      // except if we explicitly know it is paid.
+    }
+
+    const safeArch = sanitizeArch(arch);
+    const safeApi = sanitizeAndroidApi(androidApi);
+    const safeDevice = sanitizeDeviceProfileId(deviceProfileId);
+    const safeFormat = format === 'xapk' ? 'xapk' : 'apk';
+
+    const job = startDownloadJob({
+      packageId: parsed.packageId,
+      appTitle,
+      arch: safeArch,
+      androidApi: safeApi,
+      country: safeCountry,
+      deviceProfileId: safeDevice,
+      preferredFormat: safeFormat,
+    });
+
+    res.json({ job });
+  });
+
+  router.get('/download/progress/:jobId', (req, res) => {
+    const jobId = String(req.params.jobId || '').trim();
+    const record = getJobRecord(jobId);
+
+    if (!record) {
+      res.status(404).json({ error: 'Download job not found or expired.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    const sendEvent = (data: unknown) => {
+      res.write(`data: ${JSON.stringify(data)}\n\n`);
+    };
+
+    sendEvent(record.latestEvent);
+
+    if (record.latestEvent.status === 'completed' || record.latestEvent.status === 'failed') {
+      res.end();
+      return;
+    }
+
+    const listener = (event: { status: string }) => {
+      sendEvent(event);
+      if (event.status === 'completed' || event.status === 'failed') {
+        record.emitter.off('update', listener);
+        res.end();
+      }
+    };
+
+    record.emitter.on('update', listener);
+    req.on('close', () => {
+      record.emitter.off('update', listener);
+    });
+  });
+
+  router.get('/download/file/:cacheKey', (req, res) => {
+    const cacheKey = String(req.params.cacheKey || '').trim();
+    const found = getCacheEntryByKey(cacheKey);
+    if (!found) {
+      res.status(404).json({ error: 'Cached file expired or not found.' });
+      return;
+    }
+
+    const { entry, filePath } = found;
+    const safeFilename = entry.filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+    res.setHeader('Content-Length', String(entry.sizeBytes));
+    res.setHeader('X-File-SHA256', entry.sha256);
+
+    const stream = fs.createReadStream(filePath);
+    stream.pipe(res);
+  });
+
+  router.post('/reports', reportLimiter, (req, res) => {
+    const { packageId, type, email, details } = req.body as {
+      packageId?: unknown;
+      type?: unknown;
+      email?: unknown;
+      details?: unknown;
+    };
+
+    const parsed = extractAndValidatePackageId(packageId);
+    if (!parsed.valid) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+
+    const safeType: 'dmca' | 'malware' | 'paid' | 'other' =
+      type === 'dmca' || type === 'malware' || type === 'paid' || type === 'other'
+        ? type
+        : 'other';
+
+    const safeEmail = typeof email === 'string' ? email.trim().slice(0, 120) : '';
+    const safeDetails = typeof details === 'string' ? details.trim().slice(0, 1000) : '';
+
+    if (!safeDetails) {
+      res.status(400).json({ error: 'Please include report details.' });
+      return;
+    }
+
+    const store = getStore();
+    const entry = {
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      packageId: parsed.packageId,
+      type: safeType,
+      email: safeEmail,
+      details: safeDetails,
+      status: 'open' as const,
+    };
+
+    store.reports.unshift(entry);
+    if (store.reports.length > 200) {
+      store.reports = store.reports.slice(0, 200);
+    }
+    saveStore();
+
+    res.status(201).json({ ok: true, reportId: entry.id });
+  });
+
+  // --- Admin Auth & Management ---
+
+  router.get('/admin/status', (_req, res) => {
+    const hasEnvPassword = Boolean(process.env.ADMIN_PASSWORD?.trim());
+    const configured = isAdminConfigured();
+    res.json({
+      configured,
+      needsSetup: !configured && !hasEnvPassword,
+      usingEnvPassword: hasEnvPassword,
+    });
+  });
+
+  router.post('/admin/setup', authLimiter, (req, res) => {
+    if (isAdminConfigured()) {
+      res.status(409).json({ error: 'Admin password is already configured.' });
+      return;
+    }
+    const { password } = req.body as { password?: unknown };
+    if (typeof password !== 'string' || password.trim().length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters.' });
+      return;
+    }
+    const store = getStore();
+    store.adminPasswordHash = hashPassword(password.trim());
+    saveStore();
+    const token = signAdminToken();
+    res.json({ token });
+  });
+
+  router.post('/admin/login', authLimiter, (req, res) => {
+    if (!isAdminConfigured()) {
+      res.status(400).json({ error: 'Admin password has not been claimed yet.', needsSetup: true });
+      return;
+    }
+    const { password } = req.body as { password?: unknown };
+    if (typeof password !== 'string' || !password) {
+      res.status(400).json({ error: 'Password is required.' });
+      return;
+    }
+    if (!verifyAdminCredential(password)) {
+      res.status(401).json({ error: 'Invalid admin password.' });
+      return;
+    }
+    const token = signAdminToken();
+    res.json({ token });
+  });
+
+  router.get('/admin/dashboard', requireAdmin, async (_req, res) => {
+    const store = getStore();
+    const availability = await getProvidersAvailability();
+    const cacheInfo = listCacheEntries();
+
+    const envOverrides: Record<string, boolean> = {
+      DEFAULT: Boolean(process.env.PROXY_DEFAULT?.trim()),
+    };
+    for (const c of SUPPORTED_COUNTRIES) {
+      envOverrides[c.code] = Boolean(process.env[`PROXY_${c.code}`]?.trim());
+    }
+
+    res.json({
+      stats: {
+        ...store.stats,
+        cacheCount: cacheInfo.entries.length,
+        cacheTotalBytes: cacheInfo.totalBytes,
+      },
+      providers: store.providers
+        .map((p) => ({
+          ...p,
+          binaryAvailable: availability[p.id] ?? false,
+        }))
+        .sort((a, b) => a.priority - b.priority),
+      blockedPackages: store.blockedPackages,
+      errorLogs: store.errorLogs,
+      reports: store.reports,
+      cacheEntries: cacheInfo.entries,
+      cacheSettings: store.cacheSettings,
+      proxies: {
+        defaultProxy: store.proxies.defaultProxy,
+        byCountry: store.proxies.byCountry,
+        envOverrides,
+      },
+    });
+  });
+
+  router.patch('/admin/providers/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id || '');
+    const { enabled, priority } = req.body as { enabled?: unknown; priority?: unknown };
+    const store = getStore();
+    const target = store.providers.find((p) => p.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Provider not found.' });
+      return;
+    }
+    if (typeof enabled === 'boolean') target.enabled = enabled;
+    if (typeof priority === 'number' && Number.isInteger(priority) && priority >= 1 && priority <= 20) {
+      target.priority = priority;
+    }
+    saveStore();
+    res.json({ provider: target });
+  });
+
+  router.post('/admin/blocklist', requireAdmin, (req, res) => {
+    const { packageId, reason } = req.body as { packageId?: unknown; reason?: unknown };
+    const parsed = extractAndValidatePackageId(packageId);
+    if (!parsed.valid) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    const store = getStore();
+    const exists = store.blockedPackages.some(
+      (b) => b.packageId.toLowerCase() === parsed.packageId.toLowerCase(),
+    );
+    if (!exists) {
+      store.blockedPackages.unshift({
+        packageId: parsed.packageId,
+        reason: typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 200) : 'Blocked by Admin',
+        blockedAt: new Date().toISOString(),
+      });
+      saveStore();
+    }
+    res.json({ blockedPackages: store.blockedPackages });
+  });
+
+  router.delete('/admin/blocklist/:packageId', requireAdmin, (req, res) => {
+    const targetPkg = String(req.params.packageId || '').trim().toLowerCase();
+    const store = getStore();
+    store.blockedPackages = store.blockedPackages.filter(
+      (b) => b.packageId.toLowerCase() !== targetPkg,
+    );
+    saveStore();
+    res.json({ blockedPackages: store.blockedPackages });
+  });
+
+  router.put('/admin/proxies', requireAdmin, (req, res) => {
+    const { defaultProxy, byCountry } = req.body as {
+      defaultProxy?: unknown;
+      byCountry?: unknown;
+    };
+    const store = getStore();
+
+    if (typeof defaultProxy === 'string') {
+      const check = validateProxyUrl(defaultProxy);
+      if (!check.valid) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      store.proxies.defaultProxy = check.normalized;
+    }
+
+    if (byCountry && typeof byCountry === 'object') {
+      const nextByCountry: Record<string, string> = {};
+      for (const [code, val] of Object.entries(byCountry as Record<string, unknown>)) {
+        if (typeof val !== 'string') continue;
+        const safeCode = sanitizeCountry(code);
+        const check = validateProxyUrl(val);
+        if (!check.valid) {
+          res.status(400).json({ error: `${safeCode}: ${check.error}` });
+          return;
+        }
+        if (check.normalized) {
+          nextByCountry[safeCode] = check.normalized;
+        }
+      }
+      store.proxies.byCountry = nextByCountry;
+    }
+
+    saveStore();
+    res.json({ proxies: store.proxies });
+  });
+
+  router.put('/admin/cache-settings', requireAdmin, (req, res) => {
+    const { ttlHours, maxEntries } = req.body as { ttlHours?: unknown; maxEntries?: unknown };
+    const store = getStore();
+    if (typeof ttlHours === 'number' && Number.isInteger(ttlHours) && ttlHours >= 1 && ttlHours <= 168) {
+      store.cacheSettings.ttlHours = ttlHours;
+    }
+    if (typeof maxEntries === 'number' && Number.isInteger(maxEntries) && maxEntries >= 10 && maxEntries <= 1000) {
+      store.cacheSettings.maxEntries = maxEntries;
+    }
+    saveStore();
+    res.json({ cacheSettings: store.cacheSettings });
+  });
+
+  router.post('/admin/cache/cleanup', requireAdmin, (req, res) => {
+    const { purgeAll } = req.body as { purgeAll?: boolean };
+    const result = cleanupExpiredCache(Boolean(purgeAll));
+    res.json(result);
+  });
+
+  router.delete('/admin/logs', requireAdmin, (_req, res) => {
+    const store = getStore();
+    store.errorLogs = [];
+    saveStore();
+    res.json({ ok: true });
+  });
+
+  router.patch('/admin/reports/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id || '');
+    const { status } = req.body as { status?: unknown };
+    const store = getStore();
+    const report = store.reports.find((r) => r.id === id);
+    if (!report) {
+      res.status(404).json({ error: 'Report not found.' });
+      return;
+    }
+    if (status === 'open' || status === 'resolved') {
+      report.status = status;
+      saveStore();
+    }
+    res.json({ report });
+  });
+
+  return router;
+}

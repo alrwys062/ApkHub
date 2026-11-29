@@ -1,0 +1,138 @@
+export type ArchType = 'arm64-v8a' | 'armeabi-v7a';
+export type PackageFormat = 'apk' | 'xapk';
+
+export interface AppMetadata {
+  packageId: string;
+  title: string;
+  developer: string;
+  version: string;
+  versionCode?: string;
+  size: string;
+  updatedOn: string;
+  androidRequired: string;
+  installs: string;
+  rating: string;
+  category: string;
+  description: string;
+  icon: string;
+  screenshots: string[];
+  isFree: boolean;
+  priceText: string;
+  containsAds: boolean;
+  hasObbHint: boolean;
+  metadataSource: 'google-play' | 'f-droid';
+  country: string;
+  cachedAvailable?: {
+    cacheKey: string;
+    filename: string;
+    sizeBytes: number;
+    sha256: string;
+    format: string;
+    providerUsed: string;
+    expiresAt: string;
+  } | null;
+}
+
+export interface ProviderConfig {
+  id: 'apkeep' | 'gplayapi' | 'gplaycli' | 'aurora-dispenser';
+  name: string;
+  descriptionAr: string;
+  descriptionEn: string;
+  enabled: boolean;
+  priority: number;
+  binaryAvailable?: boolean;
+  sourcesLabel: string;
+}
+
+export interface DownloadJobEvent {
+  jobId: string;
+  packageId: string;
+  status: 'queued' | 'checking-cache' | 'fetching' | 'bundling' | 'hashing' | 'completed' | 'failed';
+  percent: number;
+  activeProvider?: string;
+  triedProviders: string[];
+  messageAr: string;
+  messageEn: string;
+  result?: {
+    cacheKey: string;
+    downloadUrl: string;
+    filename: string;
+    sizeBytes: number;
+    sha256: string;
+    format: string;
+    providerUsed: string;
+    fromCache: boolean;
+    expiresAt: string;
+    includesObb: boolean;
+    splitCount: number;
+  };
+  errorCode?: string;
+  errorDetails?: string;
+}
+
+export interface BlockedPackageEntry {
+  packageId: string;
+  reason: string;
+  blockedAt: string;
+}
+
+export interface ErrorLogEntry {
+  id: string;
+  timestamp: string;
+  level: 'error' | 'warn' | 'info';
+  source: string;
+  packageId?: string;
+  message: string;
+}
+
+export interface ReportEntry {
+  id: string;
+  timestamp: string;
+  packageId: string;
+  type: 'dmca' | 'malware' | 'paid' | 'other';
+  email: string;
+  details: string;
+  status: 'open' | 'resolved';
+}
+
+export interface CacheEntry {
+  cacheKey: string;
+  packageId: string;
+  arch: ArchType;
+  androidApi: number;
+  format: string;
+  filename: string;
+  sizeBytes: number;
+  sha256: string;
+  providerUsed: string;
+  includesObb: boolean;
+  splitCount: number;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface AdminDashboardData {
+  stats: {
+    totalLookups: number;
+    totalDownloads: number;
+    cacheHits: number;
+    blockedAttempts: number;
+    paidRejected: number;
+    cacheCount: number;
+    cacheTotalBytes: number;
+  };
+  providers: ProviderConfig[];
+  blockedPackages: BlockedPackageEntry[];
+  errorLogs: ErrorLogEntry[];
+  reports: ReportEntry[];
+  cacheEntries: CacheEntry[];
+  cacheSettings: {
+    ttlHours: number;
+    maxEntries: number;
+  };
+  proxies: {
+    defaultProxy: string;
+    byCountry: Record<string, string>;
+    envOverrides: Record<string, boolean>;
+  };
+}

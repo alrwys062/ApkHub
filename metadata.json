@@ -1,0 +1,6 @@
+{
+  "name": "APK Hub",
+  "description": "Fast, secure web platform to inspect and download free Android APK, Split XAPK, and OBB packages from Google Play and public mirrors.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

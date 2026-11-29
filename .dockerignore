@@ -1,0 +1,8 @@
+node_modules
+dist
+.env
+server/cache/*
+server/data/*
+server/tmp/*
+.git
+.DS_Store
