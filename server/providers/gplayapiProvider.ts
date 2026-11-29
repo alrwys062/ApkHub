@@ -5,9 +5,10 @@ import type { ApkProvider, ProviderDownloadContext, ProviderDownloadResult } fro
 import { DEVICE_PROFILES } from '../../shared/deviceProfiles.ts';
 import { createProxyDispatcher } from '../utils/validation.ts';
 import { finalizeDownloadedArtifacts } from '../utils/bundler.ts';
+import { getApkeepMaxDurationMs } from '../utils/apkeepRunner.ts';
+import { getMaxPackageBytes } from '../utils/storageConfig.ts';
 import {
   FileTooLargeError,
-  MAX_PACKAGE_BYTES,
   StreamStalledError,
   streamWebBodyToFileWithSha256,
 } from '../utils/streaming.ts';
@@ -128,20 +129,22 @@ export const gplayapiProvider: ApkProvider = {
         };
       }
 
+      const maxPackageBytes = getMaxPackageBytes();
+      const maxDurationMs = getApkeepMaxDurationMs();
       let index = 0;
       let accumulatedBytes = 0;
       for (const dlUrl of downloadUrls.slice(0, 5)) {
         const fileRes = await undiciFetch(dlUrl, {
           dispatcher,
-          signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(8 * 60_000)]),
+          signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(maxDurationMs)]),
         });
         if (!fileRes.ok) continue;
 
         const fileName = index === 0 ? `${ctx.packageId}.apk` : `config.${ctx.arch}_${index}.apk`;
         const destPath = path.join(ctx.workDir, fileName);
-        const remainingCap = MAX_PACKAGE_BYTES - accumulatedBytes;
+        const remainingCap = maxPackageBytes - accumulatedBytes;
         if (remainingCap <= 0) {
-          throw new FileTooLargeError(accumulatedBytes + 1, MAX_PACKAGE_BYTES);
+          throw new FileTooLargeError(accumulatedBytes + 1, maxPackageBytes);
         }
 
         const written = await streamWebBodyToFileWithSha256({

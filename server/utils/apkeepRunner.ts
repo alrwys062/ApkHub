@@ -3,13 +3,18 @@ import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { summarizeSingleLineError } from './bundler.ts';
-import { MAX_PACKAGE_BYTES } from './streaming.ts';
+import { getMaxFileMb, getMaxPackageBytes } from './storageConfig.ts';
 import type { ProgressByteMetrics } from '../providers/types.ts';
 
 const execFileAsync = promisify(execFile);
 
 export const APKEEP_STALL_TIMEOUT_MS = 60_000; // Fail if output size does not grow for 60s
-export const APKEEP_MAX_DURATION_MS = 8 * 60_000; // Hard cap 8 minutes total
+export const APKEEP_MAX_DURATION_MS = 8 * 60_000; // Base cap 8 minutes for 300MB
+
+export function getApkeepMaxDurationMs(): number {
+  const scaled = Math.round((getMaxFileMb() / 300) * 8 * 60_000);
+  return Math.min(60 * 60_000, Math.max(APKEEP_MAX_DURATION_MS, scaled));
+}
 
 export async function hasApkeepBinary(): Promise<boolean> {
   try {
@@ -132,9 +137,9 @@ export async function runCommandWithActivityTimeout(params: {
     env,
     signal,
     sourceLabel,
-    maxBytes = MAX_PACKAGE_BYTES,
+    maxBytes = getMaxPackageBytes(),
     stallTimeoutMs = APKEEP_STALL_TIMEOUT_MS,
-    maxDurationMs = APKEEP_MAX_DURATION_MS,
+    maxDurationMs = getApkeepMaxDurationMs(),
     pollIntervalMs = 1000,
     onProgress,
   } = params;

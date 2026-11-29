@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type { Readable } from 'node:stream';
@@ -8,7 +7,8 @@ import yauzl from 'yauzl';
 import yazl from 'yazl';
 import type { ArchType, FileAnalysisMetadata } from '../../shared/types.ts';
 import { buildDownloadFilename, sanitizeVersionForFilename } from '../../shared/filename.ts';
-import { FileTooLargeError, MAX_PACKAGE_BYTES } from './streaming.ts';
+import { getMaxPackageBytes, getTmpBaseDir } from './storageConfig.ts';
+import { FileTooLargeError } from './streaming.ts';
 
 export interface BundledOutput {
   filePath: string;
@@ -127,8 +127,9 @@ async function bundleSplitArtifactsStreaming(params: {
     }
   }, 0);
 
-  if (totalInputBytes > MAX_PACKAGE_BYTES) {
-    throw new FileTooLargeError(totalInputBytes, MAX_PACKAGE_BYTES);
+  const maxBytes = getMaxPackageBytes();
+  if (totalInputBytes > maxBytes) {
+    throw new FileTooLargeError(totalInputBytes, maxBytes);
   }
 
   const zip = new yazl.ZipFile();
@@ -173,11 +174,25 @@ async function bundleSplitArtifactsStreaming(params: {
   });
   zip.end();
 
-  await pipeline(zip.outputStream, fs.createWriteStream(outPath, { highWaterMark: 64 * 1024 }));
+  try {
+    await pipeline(zip.outputStream, fs.createWriteStream(outPath, { highWaterMark: 64 * 1024 }));
+  } finally {
+    // Remove original split APKs / OBB parts immediately once streamed into XAPK
+    const resolvedOut = path.resolve(outPath);
+    for (const partPath of [...apkFiles, ...obbFiles]) {
+      if (path.resolve(partPath) === resolvedOut) continue;
+      try {
+        if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  }
+
   const outStat = fs.statSync(outPath);
-  if (outStat.size > MAX_PACKAGE_BYTES) {
+  if (outStat.size > maxBytes) {
     fs.rmSync(outPath, { force: true });
-    throw new FileTooLargeError(outStat.size, MAX_PACKAGE_BYTES);
+    throw new FileTooLargeError(outStat.size, maxBytes);
   }
 
   return {
@@ -207,13 +222,14 @@ export async function finalizeDownloadedArtifacts(params: {
   let includesObbHint = false;
   let splitCountHint = 1;
 
+  const maxBytes = getMaxPackageBytes();
   const xapkFile = entries.find(
     (f) => f.toLowerCase().endsWith('.xapk') || f.toLowerCase().endsWith('.apks'),
   );
   if (xapkFile) {
     const stat = fs.statSync(xapkFile);
-    if (stat.size > MAX_PACKAGE_BYTES) {
-      throw new FileTooLargeError(stat.size, MAX_PACKAGE_BYTES);
+    if (stat.size > maxBytes) {
+      throw new FileTooLargeError(stat.size, maxBytes);
     }
     producedPath = xapkFile;
   } else {
@@ -224,8 +240,8 @@ export async function finalizeDownloadedArtifacts(params: {
 
     if (apkFiles.length === 1 && obbFiles.length === 0) {
       const stat = fs.statSync(apkFiles[0]);
-      if (stat.size > MAX_PACKAGE_BYTES) {
-        throw new FileTooLargeError(stat.size, MAX_PACKAGE_BYTES);
+      if (stat.size > maxBytes) {
+        throw new FileTooLargeError(stat.size, maxBytes);
       }
       producedPath = apkFiles[0];
     } else {
@@ -252,6 +268,18 @@ export async function finalizeDownloadedArtifacts(params: {
   if (path.resolve(producedPath) !== path.resolve(targetDiskPath)) {
     fs.renameSync(producedPath, targetDiskPath);
     producedPath = targetDiskPath;
+  }
+
+  // Delete any other leftover temporary files inside workDir so no duplicate copies stay on disk
+  const resolvedTarget = path.resolve(targetDiskPath);
+  for (const item of entries) {
+    if (path.resolve(item) !== resolvedTarget) {
+      try {
+        if (fs.existsSync(item)) fs.rmSync(item, { force: true });
+      } catch {
+        // ignore cleanup failure
+      }
+    }
   }
 
   const versionName =
@@ -625,7 +653,7 @@ export async function inspectArchiveContents(filePath: string): Promise<ArchiveI
 
     // For XAPK without root AndroidManifest.xml, stream inner APKs one by one to disk and scan via yauzl
     if (!outerScan.hasRootManifest && outerScan.innerApkEntries.length > 0) {
-      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apkhub-yauzl-'));
+      const tempDir = fs.mkdtempSync(path.join(getTmpBaseDir(), 'apkhub-yauzl-'));
       const baseNameCandidate =
         outerScan.innerApkEntries.find((e) => path.basename(e.fileName).toLowerCase() === 'base.apk')
           ?.fileName || outerScan.innerApkEntries[0].fileName;
@@ -795,7 +823,7 @@ export async function verifyArchiveArchitecture(
     const foundAbis = new Set<string>(outerScan.abis);
 
     if (!outerScan.hasRootManifest && outerScan.innerApkEntries.length > 0) {
-      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apkhub-abi-'));
+      const tempDir = fs.mkdtempSync(path.join(getTmpBaseDir(), 'apkhub-abi-'));
       const targetNames = new Set(outerScan.innerApkEntries.map((e) => e.fileName));
       let zipfile: yauzl.ZipFile | null = null;
       try {
@@ -1112,7 +1140,7 @@ export async function extractApkSigningCertSha256(filePath: string): Promise<str
       outerScan.innerApkEntries.find((e) => path.basename(e.fileName).toLowerCase() === 'base.apk')
         ?.fileName || outerScan.innerApkEntries[0].fileName;
 
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apkhub-cert-'));
+    const tempDir = fs.mkdtempSync(path.join(getTmpBaseDir(), 'apkhub-cert-'));
     const tempApk = path.join(tempDir, 'base.apk');
     const zipfile = await openZipDisk(filePath);
 

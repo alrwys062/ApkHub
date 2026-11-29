@@ -23,13 +23,24 @@ import {
   verifyAdminCredential,
   verifyAdminToken,
 } from '../utils/store.ts';
-import { cleanupExpiredCache, getCacheEntryByKey, listCacheEntries } from '../utils/cache.ts';
+import {
+  cleanupExpiredCache,
+  findValidCacheEntry,
+  getCacheEntryByKey,
+  listCacheEntries,
+} from '../utils/cache.ts';
 import { buildContentDisposition } from '../utils/bundler.ts';
 import { getProvidersAvailability } from '../providers/registry.ts';
 import { hasGooglePlayCredentials } from '../providers/googlePlayApkeepProvider.ts';
 import { AppNotFoundError, lookupAppMetadata, PaidAppError } from '../services/playMetadata.ts';
 import { searchPlayApps } from '../services/playSearch.ts';
-import { cancelDownloadJob, getJobRecord, startDownloadJob } from '../services/downloadManager.ts';
+import {
+  buildInsufficientDiskJobEvent,
+  cancelDownloadJob,
+  checkDiskSpaceForDownload,
+  getJobRecord,
+  startDownloadJob,
+} from '../services/downloadManager.ts';
 import {
   createRateLimiter,
   extractAndValidatePackageId,
@@ -518,6 +529,22 @@ export function createApiRouter(): express.Router {
     const safeDevice = sanitizeDeviceProfileId(deviceProfileId);
     const safeFormat = format === 'xapk' ? 'xapk' : 'apk';
 
+    // Pre-flight fs.statfs check before starting a new non-cached download job
+    const cached = findValidCacheEntry(parsed.packageId, safeArch, safeApi, safeFormat);
+    if (!cached) {
+      const diskCheck = await checkDiskSpaceForDownload(estimatedSizeBytes);
+      if (!diskCheck.ok) {
+        appendLog({
+          level: 'warn',
+          source: 'disk-space',
+          packageId: parsed.packageId,
+          message: `Pre-flight disk check rejected ${parsed.packageId}: free ${diskCheck.freeMb} MB <= required ${diskCheck.requiredMb} MB.`,
+        });
+        res.json({ job: buildInsufficientDiskJobEvent(parsed.packageId, diskCheck) });
+        return;
+      }
+    }
+
     const job = startDownloadJob({
       packageId: parsed.packageId,
       appTitle,
@@ -606,6 +633,14 @@ export function createApiRouter(): express.Router {
     }
 
     const { entry, filePath } = found;
+    let fileSize = entry.sizeBytes;
+    try {
+      fileSize = fs.statSync(filePath).size;
+    } catch {
+      res.status(404).json({ error: 'Cached file expired or not found.' });
+      return;
+    }
+
     const isXapk =
       entry.filename.toLowerCase().endsWith('.xapk') ||
       entry.filename.toLowerCase().endsWith('.apks') ||
@@ -615,10 +650,70 @@ export function createApiRouter(): express.Router {
 
     res.setHeader('Content-Type', mimeType);
     res.setHeader('Content-Disposition', buildContentDisposition(entry.filename));
-    res.setHeader('Content-Length', String(entry.sizeBytes));
+    res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('X-File-SHA256', entry.sha256);
 
-    const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
+    let start = 0;
+    let end = Math.max(0, fileSize - 1);
+    let isPartial = false;
+
+    const rangeHeader = req.headers.range;
+    if (typeof rangeHeader === 'string' && rangeHeader.trim()) {
+      const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+      if (!match || (match[1] === '' && match[2] === '') || fileSize === 0) {
+        res.status(416);
+        res.setHeader('Content-Range', `bytes */${fileSize}`);
+        res.end();
+        return;
+      }
+
+      if (match[1] === '') {
+        const suffixLen = Number(match[2]);
+        if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) {
+          res.status(416);
+          res.setHeader('Content-Range', `bytes */${fileSize}`);
+          res.end();
+          return;
+        }
+        start = Math.max(0, fileSize - suffixLen);
+        end = fileSize - 1;
+      } else {
+        start = Number(match[1]);
+        end = match[2] === '' ? fileSize - 1 : Math.min(fileSize - 1, Number(match[2]));
+        if (
+          !Number.isSafeInteger(start) ||
+          !Number.isSafeInteger(end) ||
+          start < 0 ||
+          start >= fileSize ||
+          end < start
+        ) {
+          res.status(416);
+          res.setHeader('Content-Range', `bytes */${fileSize}`);
+          res.end();
+          return;
+        }
+      }
+      isPartial = true;
+    }
+
+    const contentLength = fileSize === 0 ? 0 : end - start + 1;
+    if (isPartial) {
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+    } else {
+      res.status(200);
+    }
+    res.setHeader('Content-Length', String(contentLength));
+
+    if (req.method === 'HEAD' || contentLength === 0) {
+      res.end();
+      return;
+    }
+
+    const stream = fs.createReadStream(
+      filePath,
+      isPartial ? { start, end, highWaterMark: 64 * 1024 } : { highWaterMark: 64 * 1024 },
+    );
     stream.on('error', (err) => {
       if (!res.headersSent) {
         res.status(500).json({ error: 'Failed to read cached file stream.' });

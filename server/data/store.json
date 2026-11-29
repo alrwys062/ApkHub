@@ -68,6 +68,13 @@
   },
   "errorLogs": [
     {
+      "id": "28454f69-9ba3-4e4a-b447-3c5e00cef863",
+      "timestamp": "2026-11-29T19:13:40.231Z",
+      "level": "info",
+      "source": "tmp-cleanup",
+      "message": "Removed 1 stale/oversized tmp items (0.00 MB reclaimed)."
+    },
+    {
       "id": "81cb65cf-737d-49e7-8944-d390ee19e57e",
       "timestamp": "2026-11-29T18:55:59.075Z",
       "level": "info",

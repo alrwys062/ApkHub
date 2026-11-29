@@ -10,8 +10,8 @@ import {
   verifyArchiveArchitecture,
 } from '../utils/bundler.ts';
 import {
-  APKEEP_MAX_DURATION_MS,
   APKEEP_STALL_TIMEOUT_MS,
+  getApkeepMaxDurationMs,
   hasApkeepBinary,
   runCommandWithActivityTimeout,
 } from '../utils/apkeepRunner.ts';
@@ -123,7 +123,7 @@ async function runApkeepAttempt(params: {
     signal: ctx.signal,
     sourceLabel: `apkeep (${source})`,
     stallTimeoutMs: APKEEP_STALL_TIMEOUT_MS,
-    maxDurationMs: source === 'apk-pure' ? APKEEP_MAX_DURATION_MS : 60_000,
+    maxDurationMs: source === 'apk-pure' ? getApkeepMaxDurationMs() : 60_000,
     onProgress: ctx.onProgress,
   });
 }
@@ -231,6 +231,7 @@ export const apkeepProvider: ApkProvider = {
       }
 
       if (!attempt.ok) {
+        fs.rmSync(sourceDir, { recursive: true, force: true });
         subErrors.push(`${source}: ${attempt.error}`);
         if (attempt.stallTimedOut) {
           ctx.onProgress(
@@ -399,6 +400,7 @@ export const apkeepProvider: ApkProvider = {
               );
             }
           }
+          fs.rmSync(armv7Dir, { recursive: true, force: true });
           subErrors.push(`apk-pure (armeabi-v7a fallback): no standalone APK available (only XAPK)`);
         } else {
           subErrors.push(`${source}: returned XAPK while standalone APK was requested`);

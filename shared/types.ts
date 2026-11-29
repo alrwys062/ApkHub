@@ -155,6 +155,8 @@ export interface DownloadLogEntry {
   providerUsed: string;
   sourceUsed: string;
   fromCache: boolean;
+  durationMs?: number;
+  avgSpeedBytesPerSec?: number;
 }
 
 export interface ReportEntry {

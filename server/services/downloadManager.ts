@@ -7,6 +7,7 @@ import { buildDownloadFilename, sanitizeVersionForFilename } from '../../shared/
 import { appendDownloadLog, appendLog, getStore, saveStore } from '../utils/store.ts';
 import {
   cleanupTempDir,
+  ensureDiskSpaceAndCleanup,
   findValidCacheEntry,
   getCacheEntryByKey,
   storeInCache,
@@ -19,10 +20,15 @@ import {
   summarizeSingleLineError,
   verifyArchiveArchitecture,
 } from '../utils/bundler.ts';
-import { FileTooLargeError, MAX_PACKAGE_BYTES } from '../utils/streaming.ts';
+import { getApkeepMaxDurationMs } from '../utils/apkeepRunner.ts';
+import {
+  checkRequiredDiskSpace,
+  getMaxPackageBytes,
+  getTmpBaseDir,
+  type DiskSpaceCheckResult,
+} from '../utils/storageConfig.ts';
+import { FileTooLargeError } from '../utils/streaming.ts';
 import { resolveConfinedPath, resolveProxyUrlForCountry } from '../utils/validation.ts';
-
-const TMP_BASE_DIR = path.resolve(process.cwd(), 'server', 'tmp');
 
 const SLOW_SPEED_THRESHOLD_BYTES = 1024 * 1024; // 1 MB/s
 const SLOW_DURATION_MS = 30_000; // 30 seconds
@@ -103,6 +109,52 @@ function refreshQueuedPositions(): void {
   });
 }
 
+function getActiveAndQueuedJobIds(extraJobId?: string): Set<string> {
+  const ids = new Set<string>();
+  if (activeJobId) ids.add(activeJobId);
+  if (extraJobId) ids.add(extraJobId);
+  for (const item of jobQueue) {
+    ids.add(item.jobId);
+  }
+  return ids;
+}
+
+export async function checkDiskSpaceForDownload(
+  estimatedSizeBytes?: number | null,
+): Promise<DiskSpaceCheckResult> {
+  const activeJobIds = getActiveAndQueuedJobIds();
+  const requiredBytes =
+    typeof estimatedSizeBytes === 'number' && Number.isFinite(estimatedSizeBytes) && estimatedSizeBytes > 0
+      ? Math.ceil(estimatedSizeBytes * 2)
+      : 0;
+  await ensureDiskSpaceAndCleanup({ activeJobIds, requiredBytes });
+  return checkRequiredDiskSpace(estimatedSizeBytes);
+}
+
+export function buildInsufficientDiskJobEvent(
+  packageId: string,
+  diskCheck: DiskSpaceCheckResult,
+  jobId: string = crypto.randomUUID(),
+  startedAt = new Date().toISOString(),
+): DownloadJobEvent {
+  return {
+    jobId,
+    packageId,
+    status: 'failed',
+    percent: 0,
+    downloadedBytes: 0,
+    totalBytes: null,
+    startedAt,
+    stageLabelAr: 'مساحة غير كافية',
+    stageLabelEn: 'Insufficient disk',
+    triedProviders: [],
+    errorCode: 'INSUFFICIENT_DISK_SPACE',
+    errorDetails: `Free disk space ${diskCheck.freeMb} MB <= required ${diskCheck.requiredMb} MB`,
+    messageAr: `المساحة الحرة على الخادم غير كافية (${diskCheck.freeMb} MB متاح، والمطلوب أكثر من ${diskCheck.requiredMb} MB). حمّل مباشرة من المصادر البديلة أدناه.`,
+    messageEn: `Insufficient free disk space on server (${diskCheck.freeMb} MB free, requires > ${diskCheck.requiredMb} MB). Download directly from the alternative sources below.`,
+  };
+}
+
 async function drainQueue(): Promise<void> {
   if (activeJobId !== null) return;
   const next = jobQueue.shift();
@@ -111,14 +163,13 @@ async function drainQueue(): Promise<void> {
   activeJobId = next.jobId;
   refreshQueuedPositions();
 
-  const activeSet = new Set<string>([next.jobId]);
-  cleanupTempDir(activeSet);
+  cleanupTempDir(getActiveAndQueuedJobIds(next.jobId));
 
   try {
     await runPipeline(next.jobId, next.params);
   } finally {
     activeJobId = null;
-    cleanupTempDir(new Set<string>());
+    cleanupTempDir(getActiveAndQueuedJobIds());
     void drainQueue();
   }
 }
@@ -181,7 +232,7 @@ export function cancelDownloadJob(jobId: string): {
   activeControllers.delete(jobId);
 
   try {
-    const jobTmpDir = resolveConfinedPath(TMP_BASE_DIR, jobId);
+    const jobTmpDir = resolveConfinedPath(getTmpBaseDir(), jobId);
     if (fs.existsSync(jobTmpDir)) {
       fs.rmSync(jobTmpDir, { recursive: true, force: true });
     }
@@ -220,6 +271,7 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
     return;
   }
 
+  const pipelineStartMs = Date.now();
   const store = getStore();
   const startedAt = new Date().toISOString();
   let workDir = '';
@@ -288,6 +340,7 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
         providerUsed: cached.providerUsed,
         sourceUsed: resolvedSource,
         fromCache: true,
+        durationMs: Math.max(1, Date.now() - pipelineStartMs),
       });
 
       emitJobEvent(jobId, {
@@ -333,9 +386,23 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
 
     logStageMemory('checking-cache', 'end', params.packageId, jobId);
 
-    // 2. Prepare confined working directory
-    fs.mkdirSync(TMP_BASE_DIR, { recursive: true });
-    workDir = resolveConfinedPath(TMP_BASE_DIR, jobId);
+    // 1.5 Pre-flight fs.statfs disk space check after auto-cleanup
+    const diskCheck = await checkDiskSpaceForDownload(params.estimatedSizeBytes);
+    if (!diskCheck.ok) {
+      appendLog({
+        level: 'warn',
+        source: 'disk-space',
+        packageId: params.packageId,
+        message: `Blocked download start for ${params.packageId}: free disk ${diskCheck.freeMb} MB <= required ${diskCheck.requiredMb} MB.`,
+      });
+      emitJobEvent(jobId, buildInsufficientDiskJobEvent(params.packageId, diskCheck, jobId, startedAt));
+      scheduleJobCleanup(jobId);
+      return;
+    }
+
+    // 2. Prepare confined working directory inside TMP_DIR
+    const tmpBaseDir = getTmpBaseDir();
+    workDir = resolveConfinedPath(tmpBaseDir, jobId);
     fs.mkdirSync(workDir, { recursive: true });
 
     const googlePlayConfigured = Boolean(
@@ -361,7 +428,10 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
     const proxyUrl = resolveProxyUrlForCountry(params.country, store.proxies);
     const triedProviders: string[] = [];
     const providerErrors: string[] = [];
-    const maxLimitMb = Math.round(MAX_PACKAGE_BYTES / (1024 * 1024));
+    const maxPackageBytes = getMaxPackageBytes();
+    const maxLimitMb = Math.round(maxPackageBytes / (1024 * 1024));
+    const apkeepCapMs = getApkeepMaxDurationMs();
+    const apkeepCapMin = Math.round(apkeepCapMs / 60_000);
     const estStoreBytes =
       typeof params.estimatedSizeBytes === 'number' && params.estimatedSizeBytes > 0
         ? params.estimatedSizeBytes
@@ -376,6 +446,7 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
     let lastStalledNoticeEn: string | undefined;
 
     logStageMemory('fetching', 'start', params.packageId, jobId);
+    const fetchStartMs = Date.now();
 
     for (const providerCfg of enabledProviders) {
       if (cancelledJobs.has(jobId)) {
@@ -390,22 +461,22 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
 
       const budgetMs =
         provider.id === 'apkeep' || provider.id === 'google-play'
-          ? 9 * 60_000
+          ? apkeepCapMs + 60_000
           : provider.id === 'aurora-dispenser'
             ? 10_000
-            : 30_000;
+            : Math.max(30_000, apkeepCapMs);
 
       const timeoutLabelAr =
         provider.id === 'aurora-dispenser'
           ? 'مهلة 10 ثوانٍ'
           : provider.id === 'apkeep' || provider.id === 'google-play'
-            ? 'مهلة نشاط 60ث / حد 8د'
+            ? `مهلة نشاط 60ث / حد ${apkeepCapMin}د`
             : 'مهلة 30 ثانية';
       const timeoutLabelEn =
         provider.id === 'aurora-dispenser'
           ? '10s timeout'
           : provider.id === 'apkeep' || provider.id === 'google-play'
-            ? '60s stall / 8m cap'
+            ? `60s stall / ${apkeepCapMin}m cap`
             : '30s timeout';
 
       emitJobEvent(jobId, {
@@ -579,8 +650,13 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
         logStageMemory('fetching', 'end', params.packageId, jobId);
 
         const fileStat = fs.statSync(result.filePath);
-        if (fileStat.size > MAX_PACKAGE_BYTES) {
-          const tooLargeErr = new FileTooLargeError(fileStat.size, MAX_PACKAGE_BYTES);
+        if (fileStat.size > maxPackageBytes) {
+          const tooLargeErr = new FileTooLargeError(fileStat.size, maxPackageBytes);
+          try {
+            fs.rmSync(providerSubDir, { recursive: true, force: true });
+          } catch {
+            // ignore cleanup failure
+          }
           appendLog({
             level: 'warn',
             source: `provider:${provider.id}`,
@@ -707,11 +783,17 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
         store.stats.totalDownloads += 1;
         saveStore();
 
+        const durationMs = Math.max(1, Date.now() - fetchStartMs);
+        const avgSpeedBytesPerSec = Math.round(cachedEntry.sizeBytes / (durationMs / 1000));
+        const sizeMbStr = (cachedEntry.sizeBytes / (1024 * 1024)).toFixed(2);
+        const durationSecStr = (durationMs / 1000).toFixed(1);
+        const avgSpeedMbStr = (avgSpeedBytesPerSec / (1024 * 1024)).toFixed(2);
+
         appendLog({
           level: result.fallbackToArmv7 || isSplitArchive ? 'warn' : 'info',
           source: `download:${resolvedSource}`,
           packageId: params.packageId,
-          message: `Requested arch: ${params.arch} | Downloaded arch: ${expectedArch} | Verified pkg: ${fileInfo.filePackageName} (v${fileInfo.versionName || '?'} / ${fileInfo.versionCode || '?'}) | Actual file: ${cachedEntry.filename} (${cachedEntry.format}, ${cachedEntry.sizeBytes} bytes)${result.fallbackToArmv7 ? ' [fallback armeabi-v7a for standard APK]' : ''}${isSplitArchive ? ' [split XAPK archive]' : ''}`,
+          message: `Requested arch: ${params.arch} | Downloaded arch: ${expectedArch} | Verified pkg: ${fileInfo.filePackageName} (v${fileInfo.versionName || '?'} / ${fileInfo.versionCode || '?'}) | Actual file: ${cachedEntry.filename} (${cachedEntry.format}, ${sizeMbStr} MB in ${durationSecStr}s @ ${avgSpeedMbStr} MB/s)${result.fallbackToArmv7 ? ' [fallback armeabi-v7a for standard APK]' : ''}${isSplitArchive ? ' [split XAPK archive]' : ''}`,
         });
 
         appendDownloadLog({
@@ -726,6 +808,8 @@ async function runPipeline(jobId: string, params: StartDownloadParams): Promise<
           providerUsed: cachedEntry.providerUsed,
           sourceUsed: resolvedSource,
           fromCache: false,
+          durationMs,
+          avgSpeedBytesPerSec,
         });
 
         emitJobEvent(jobId, {

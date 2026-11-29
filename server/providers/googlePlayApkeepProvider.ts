@@ -3,8 +3,8 @@ import path from 'node:path';
 import type { ApkProvider, ProviderDownloadContext, ProviderDownloadResult } from './types.ts';
 import { finalizeDownloadedArtifacts, verifyArchiveArchitecture } from '../utils/bundler.ts';
 import {
-  APKEEP_MAX_DURATION_MS,
   APKEEP_STALL_TIMEOUT_MS,
+  getApkeepMaxDurationMs,
   hasApkeepBinary,
   runCommandWithActivityTimeout,
 } from '../utils/apkeepRunner.ts';
@@ -73,7 +73,7 @@ export const googlePlayApkeepProvider: ApkProvider = {
       signal: ctx.signal,
       sourceLabel: 'google-play (apkeep)',
       stallTimeoutMs: APKEEP_STALL_TIMEOUT_MS,
-      maxDurationMs: APKEEP_MAX_DURATION_MS,
+      maxDurationMs: getApkeepMaxDurationMs(),
       onProgress: ctx.onProgress,
     });
 
@@ -87,6 +87,7 @@ export const googlePlayApkeepProvider: ApkProvider = {
     }
 
     if (!attempt.ok) {
+      fs.rmSync(outDir, { recursive: true, force: true });
       return {
         success: false,
         error: attempt.error || 'apkeep google-play download failed.',

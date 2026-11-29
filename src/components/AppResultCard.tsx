@@ -813,7 +813,9 @@ export function AppResultCard({
               <div className="flex items-center gap-2.5 text-sm font-bold text-amber-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
                 <span>
-                  {downloadJob.errorCode === 'FILE_TOO_LARGE' || downloadJob.errorCode === 'CANCELLED'
+                  {downloadJob.errorCode === 'FILE_TOO_LARGE' ||
+                  downloadJob.errorCode === 'INSUFFICIENT_DISK_SPACE' ||
+                  downloadJob.errorCode === 'CANCELLED'
                     ? lang === 'ar'
                       ? downloadJob.messageAr
                       : downloadJob.messageEn

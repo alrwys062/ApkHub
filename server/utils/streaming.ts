@@ -3,14 +3,13 @@ import crypto from 'node:crypto';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
-
-export const MAX_PACKAGE_BYTES = 300 * 1024 * 1024; // 300 MB hard limit
+import { getMaxPackageBytes } from './storageConfig.ts';
 
 export class FileTooLargeError extends Error {
   sizeBytes: number;
   limitBytes: number;
 
-  constructor(sizeBytes: number, limitBytes = MAX_PACKAGE_BYTES) {
+  constructor(sizeBytes: number, limitBytes = getMaxPackageBytes()) {
     const mb = (sizeBytes / (1024 * 1024)).toFixed(1);
     const limitMb = Math.round(limitBytes / (1024 * 1024));
     super(`File size (${mb} MB) exceeds maximum allowed limit (${limitMb} MB).`);
@@ -48,7 +47,7 @@ export async function streamWebBodyToFileWithSha256(params: {
     body,
     contentLengthHeader,
     destPath,
-    maxBytes = MAX_PACKAGE_BYTES,
+    maxBytes = getMaxPackageBytes(),
     stallTimeoutMs = 60_000,
     signal,
     onProgress,
@@ -114,7 +113,7 @@ export async function streamWebBodyToFileWithSha256(params: {
   });
 
   const readable = Readable.fromWeb(body);
-  const writer = fs.createWriteStream(destPath);
+  const writer = fs.createWriteStream(destPath, { highWaterMark: 64 * 1024 });
 
   try {
     await pipeline(readable, meterAndHash, writer, { signal: combinedSignal });
@@ -138,6 +137,16 @@ export async function streamWebBodyToFileWithSha256(params: {
   } finally {
     clearInterval(stallTimer);
   }
+}
+
+export async function computeFileSha256Stream(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
 }
 
 /**
@@ -168,4 +177,36 @@ export async function copyFileWithSha256Stream(
     sizeBytes,
     sha256: hash.digest('hex'),
   };
+}
+
+/**
+ * Moves `sourcePath` into `destPath` via instant atomic `rename` when on the same filesystem
+ * (zero duplicate multi-GB disk copy), falling back to streaming copy + delete across mounts.
+ */
+export async function moveOrStreamFileWithSha256(
+  sourcePath: string,
+  destPath: string,
+  precomputedSha256?: string | null,
+): Promise<{ sizeBytes: number; sha256: string }> {
+  try {
+    fs.renameSync(sourcePath, destPath);
+    const sizeBytes = fs.statSync(destPath).size;
+    const sha256 =
+      precomputedSha256 && /^[a-f0-9]{64}$/i.test(precomputedSha256)
+        ? precomputedSha256
+        : await computeFileSha256Stream(destPath);
+    return { sizeBytes, sha256 };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'EXDEV') {
+      throw err;
+    }
+    const result = await copyFileWithSha256Stream(sourcePath, destPath);
+    try {
+      if (fs.existsSync(sourcePath)) fs.unlinkSync(sourcePath);
+    } catch {
+      // ignore cleanup error
+    }
+    return result;
+  }
 }

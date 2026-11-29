@@ -7,9 +7,9 @@ import { DEVICE_PROFILES } from '../../shared/deviceProfiles.ts';
 import { createProxyDispatcher } from '../utils/validation.ts';
 import { finalizeDownloadedArtifacts } from '../utils/bundler.ts';
 import { checkFdroidPackageExists } from '../utils/fdroid.ts';
+import { getMaxPackageBytes } from '../utils/storageConfig.ts';
 import {
   FileTooLargeError,
-  MAX_PACKAGE_BYTES,
   StreamStalledError,
   streamWebBodyToFileWithSha256,
 } from '../utils/streaming.ts';
@@ -97,7 +97,7 @@ export const auroraDispenserProvider: ApkProvider = {
                   body: apkRes.body as unknown as WebReadableStream<Uint8Array> | null,
                   contentLengthHeader: apkRes.headers.get('content-length'),
                   destPath: outFile,
-                  maxBytes: MAX_PACKAGE_BYTES,
+                  maxBytes: getMaxPackageBytes(),
                   signal: combinedSignal,
                   onProgress: (downloadedBytes, totalBytes, speedBytesPerSec) => {
                     const pct =

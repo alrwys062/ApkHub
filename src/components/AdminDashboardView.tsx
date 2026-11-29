@@ -795,6 +795,14 @@ export function AdminDashboardView({ lang, token, setToken }: AdminDashboardView
                     <span translate="no" className="notranslate font-mono text-violet-300" dir="ltr">
                       source: {dl.sourceUsed} {dl.fromCache ? '(cache)' : ''}
                     </span>
+                    {typeof dl.durationMs === 'number' && dl.durationMs > 0 && (
+                      <span translate="no" className="notranslate font-mono text-emerald-300 tabular-nums" dir="ltr">
+                        {(dl.durationMs / 1000).toFixed(1)}s
+                        {typeof dl.avgSpeedBytesPerSec === 'number' && dl.avgSpeedBytesPerSec > 0
+                          ? ` · ${(dl.avgSpeedBytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`
+                          : ''}
+                      </span>
+                    )}
                   </div>
                 </div>
               ))}
